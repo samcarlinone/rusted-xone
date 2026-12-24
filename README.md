@@ -1,3 +1,8 @@
+> **AI use disclaimer:** This project was written by an AI agent (Claude, by Anthropic) at the
+> direction of a human: the code, tests, installer and documentation. It has been tested only
+> against a simulated dongle, which the same AI wrote, and not yet on real hardware. It runs as
+> root. Read the code before you rely on it, and use it at your own risk.
+
 # rusted-xone
 
 Use official Xbox One controllers with the Xbox Wireless Adapter (the small dongle, USB ID
