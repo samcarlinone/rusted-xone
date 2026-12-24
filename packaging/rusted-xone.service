@@ -1,0 +1,21 @@
+[Unit]
+Description=Xbox One controllers on the Xbox Wireless Adapter
+RequiresMountsFor=/home/.rusted-xone
+# Never stop trying to restart.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStartPre=-/usr/bin/modprobe uhid
+ExecStart=/home/.rusted-xone/rusted-xone run
+Restart=always
+RestartSec=1
+WatchdogSec=30
+TimeoutStopSec=10
+# Input should not stutter while a game uses every core.
+Nice=-15
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Prepare the Xbox Wireless Adapter for sleep and wake it up again
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# "-": a problem here must never keep the machine from sleeping.
+ExecStart=-/home/.rusted-xone/rusted-xone suspend
+ExecStop=-/home/.rusted-xone/rusted-xone resume
+TimeoutStartSec=10
+TimeoutStopSec=10
+
+[Install]
+WantedBy=sleep.target

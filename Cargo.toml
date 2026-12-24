@@ -1,0 +1,42 @@
+[package]
+name = "rusted-xone"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Userspace driver for official Xbox One controllers on the Xbox Wireless Adapter, built for SteamOS"
+default-run = "rusted-xone"
+
+[dependencies]
+getrandom = { version = "0.4", features = ["sys_rng"] }
+hmac = "0.13"
+nusb = "0.2.10"
+p256 = { version = "0.14", default-features = false, features = ["std", "ecdh", "getrandom"] }
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
+rustix = { version = "1.1", features = ["event", "time", "process", "fs"] }
+sha2 = "0.11"
+signal-hook = "0.4"
+
+[features]
+# Builds `rusted-xone-sim`, a fake dongle + controller served over USB/IP.
+sim = []
+
+[[bin]]
+name = "rusted-xone"
+path = "src/main.rs"
+
+[[bin]]
+name = "rusted-xone-sim"
+path = "src/bin/sim.rs"
+required-features = ["sim"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "debuginfo"
+
+# RSA is unusably slow unoptimised, which matters for the simulator tests.
+[profile.dev.package."*"]
+opt-level = 3

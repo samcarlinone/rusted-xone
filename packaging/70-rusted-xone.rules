@@ -1,0 +1,2 @@
+# Lets Steam and games open our gamepads directly, which is needed for trigger rumble.
+KERNEL=="hidraw*", KERNELS=="0005:045E:0B20.*", MODE="0660", TAG+="uaccess"
