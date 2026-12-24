@@ -34,7 +34,7 @@ WHERE TO LOOK IN THE SOURCE
   controller never connects     src/session.rs (associate), src/wlan.rs (parse)
   connects, then no input       src/gip.rs, src/pad.rs, src/uhid.rs
   handshake problems            src/auth.rs, src/gip.rs (chunk, acknowledged)
-  dropouts                      src/session.rs (lost, check_health), KERNEL LOG for USB
+  dropouts                      src/session.rs (suspect, check_health), src/gip.rs (check_life), KERNEL LOG for USB
   'rusted-xone replay FILE' feeds the received packets of this file through the driver.
   Handshakes cannot succeed there, because the random numbers differ.
 ";

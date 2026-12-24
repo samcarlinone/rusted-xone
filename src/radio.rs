@@ -544,6 +544,22 @@ impl<U: Usb> Radio<U> {
         self.write(BEACON_TIME, BEACON_ON)
     }
 
+    /// Whether the chip still does what `set_beacon` told it. Compares the receive filter and
+    /// the part of the beacon that differs between dongles, channels and pairing states.
+    pub fn is_set_up(&mut self, pairing: bool, wide: bool) -> Result<bool> {
+        self.usb.flush()?;
+        if self.read(RX_FILTER)? != if wide { FILTER_WIDE } else { FILTER_NORMAL } {
+            return Ok(false);
+        }
+        let beacon = wlan::beacon(&self.mac, self.channel(), pairing);
+        for at in [64, 68] {
+            if self.read(BEACON_MEM + at)?.to_le_bytes() != beacon[at as usize..][..4] {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Check that the chip is still set up as an active access point.
     pub fn health(&mut self) -> Result<()> {
         let version = self.read(CHIP_VERSION)?;

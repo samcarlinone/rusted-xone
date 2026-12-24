@@ -99,6 +99,8 @@ pub struct Controller {
     pub input_interval: u64,
     /// Never answers identify requests.
     pub mute: bool,
+    /// Never acknowledges a request to set its light.
+    pub ignores_pings: bool,
     sent_input: [u8; 14],
     sent_guide: bool,
     input_at: u64,
@@ -169,6 +171,7 @@ impl Controller {
             battery: 0x8b,
             input_interval: 0,
             mute: false,
+            ignores_pings: false,
             sent_input: [0; 14],
             sent_guide: false,
             input_at: 0,
@@ -294,7 +297,7 @@ impl Controller {
             me.packet(out, 1, 0x20, Some(seq), None, &a);
         };
         if options & 0x80 == 0 {
-            if options & 0x10 != 0 {
+            if options & 0x10 != 0 && !(command == 10 && self.ignores_pings) {
                 ack(self, out, len, 0);
             }
             // Repeats are acknowledged but not acted upon.
@@ -626,7 +629,7 @@ impl Dongle {
         self.regs.get(&a).copied().unwrap_or(0)
     }
 
-    fn bytes(&self, a: u32, n: u32) -> Vec<u8> {
+    pub fn bytes(&self, a: u32, n: u32) -> Vec<u8> {
         (a..a + n).map(|a| self.mem.get(&a).copied().unwrap_or(0)).collect()
     }
 
@@ -665,6 +668,7 @@ impl Dongle {
         };
         let v = match a {
             0 => 0x7612_0044,
+            0xc000..0xc800 => u32::from_le_bytes(self.bytes(a, 4).try_into().unwrap()),
             _ => self.reg(a),
         };
         Some(v.to_le_bytes().to_vec())
@@ -935,6 +939,13 @@ impl Dongle {
     }
     pub fn inject(&mut self, ep: u8, raw: Vec<u8>) {
         self.to_host.push_back((ep, raw));
+    }
+
+    /// The chip forgets what was written to its memory.
+    pub fn wipe(&mut self, from: u32, len: u32) {
+        for a in from..from + len {
+            self.mem.insert(a, 0);
+        }
     }
 
     /// Unplug and plug back in. `power` loses the firmware.

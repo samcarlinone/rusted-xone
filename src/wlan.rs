@@ -76,15 +76,16 @@ pub fn beacon(us: &Mac, channel: u8, pairing: bool) -> Vec<u8> {
 pub enum Message<'a> {
     /// The button on the dongle was pressed.
     Button,
-    /// The firmware lost contact with a controller.
+    /// The firmware lost contact with the controller in this slot. It does not say which
+    /// controller that was, and the slot may have a new one by the time we read this.
     ClientLost(u8),
     /// The firmware crashed.
     Crash,
     Associate(Mac),
-    Disassociate(u8),
+    Disassociate(Mac),
     PairRequest(Mac),
-    EnableEncryption(u8),
-    Data { wcid: u8, gip: &'a [u8] },
+    EnableEncryption(Mac),
+    Data { from: Mac, gip: &'a [u8] },
     /// Valid, but nothing we act on.
     Ignored(&'static str),
     Malformed(&'static str),
@@ -134,8 +135,8 @@ fn parse_wlan<'a>(body: &'a [u8], us: &Mac) -> Message<'a> {
     }
     let (wi, frame) = body.split_at(RXWI_LEN);
     let word = |i: usize| u32::from_le_bytes([wi[i], wi[i + 1], wi[i + 2], wi[i + 3]]);
+    // The slot number in here is only as good as the chip's table: go by the address instead.
     let (rxinfo, ctl) = (word(0), word(4));
-    let wcid = ctl as u8;
     let mpdu = (ctl >> 16 & 0x3fff) as usize;
     let fc = u16::from_le_bytes([frame[0], frame[1]]);
     let hdr = header_len(fc);
@@ -160,12 +161,12 @@ fn parse_wlan<'a>(body: &'a [u8], us: &Mac) -> Message<'a> {
         return Message::Malformed("bad sender address");
     }
     match fc & 0xfc {
-        0x88 => Message::Data { wcid, gip: payload },
+        0x88 => Message::Data { from: addr, gip: payload },
         0x00 => Message::Associate(addr),
-        0xa0 => Message::Disassociate(wcid),
+        0xa0 => Message::Disassociate(addr),
         0x70 => match payload {
             [0x70, 0x01, ..] => Message::PairRequest(addr),
-            [0x70, 0x10, ..] => Message::EnableEncryption(wcid),
+            [0x70, 0x10, ..] => Message::EnableEncryption(addr),
             [0x70, _, ..] => Message::Ignored("unknown controller command"),
             _ => Message::Malformed("bad controller command"),
         },

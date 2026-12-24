@@ -52,8 +52,12 @@ Also useful: `/home/.rusted-xone/rusted-xone status`, and `help` for the rest. S
 | --- | --- |
 | Damaged packet | Logged and dropped |
 | Lost packet | Sent again, a stalled handshake is restarted |
+| Controller seems lost | Its buttons are released and it is asked for a sign of life. If the news was wrong or late, it just carries on |
+| Controller disappears without a word | Noticed after about 5 seconds of silence, if it is known to answer when asked |
+| Rumble command gets lost | Repeated within a second. Motors never run longer than 2.5 seconds on one command |
 | Controller drops out | Buttons are released. Games keep the gamepad for 5 seconds, so a quick reconnect goes unnoticed |
 | Dongle stops working | Noticed within about 15 seconds, firmware is loaded again, gamepads stay for 20 seconds |
+| Radio loses its settings | Compared every 5 seconds and written again |
 | Errors repeat | Stronger resets with growing pauses, a USB reset last |
 | Driver crashes or hangs | systemd restarts it |
 | Sleep | Controllers are turned off, everything starts fresh on wake-up |
@@ -68,11 +72,26 @@ Also useful: `/home/.rusted-xone/rusted-xone status`, and `help` for the rest. S
 
 `src/lib.rs` lists the layers. Rules worth keeping:
 
+- Every message can be lost, late, repeated or wrong. Keep as little state as possible and derive
+  the rest from the latest evidence. Do not store what can be computed (`connected`, the light).
+- Whatever matters only in one phase belongs inside that variant of the enum (`Phase` in
+  `gip.rs` and `supervisor.rs`, `Listening`, `Health`), so impossible combinations cannot exist.
+- Make things expire unless renewed (gamepads, rumble) instead of relying on a final message.
+- A controller is identified by its address. The slot number in a frame is only a hint.
+- News that a controller is gone is a suspicion (`Client::lost_at`) until silence confirms it.
 - Packets come from the air: never trust a length, never panic, drop and log instead.
 - `Radio` order and delays come from drivers known to work. Change them only with evidence.
 - Do not repeat the handshake on an encrypted link: the two sides can end up with different keys.
 - Never write a session key to the log.
 - When hardware contradicts the simulator, correct the simulator first, then the driver.
+
+Assumptions to check on real hardware, all visible in a debug file:
+
+- Controllers acknowledge the ping (an LED command, `src/gip.rs`, `check_life`). If they never
+  do, silence alone never disconnects them.
+- Pings do not keep an idle controller from turning itself off.
+- Renewing rumble once a second cannot be felt.
+- The beacon can be read back from the chip. If not, the check turns itself off and says so.
 
 Protocol knowledge comes from [xow](https://github.com/medusalix/xow),
 [xone](https://github.com/medusalix/xone) and

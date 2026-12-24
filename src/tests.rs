@@ -21,6 +21,8 @@ struct PadLog {
     alive: bool,
     created: u32,
     reports: Vec<Vec<u8>>,
+    /// The next report fails.
+    broken: bool,
 }
 type Log = Rc<RefCell<std::collections::HashMap<Mac, PadLog>>>;
 struct Factory(Log);
@@ -38,7 +40,12 @@ impl PadFactory for Factory {
 }
 impl VirtualPad for FakePad {
     fn send(&mut self, r: &[u8]) -> std::io::Result<()> {
-        self.1.borrow_mut().get_mut(&self.0).unwrap().reports.push(r.to_vec());
+        let mut l = self.1.borrow_mut();
+        let p = l.get_mut(&self.0).unwrap();
+        if std::mem::take(&mut p.broken) {
+            return Err(std::io::Error::other("broken"));
+        }
+        p.reports.push(r.to_vec());
         Ok(())
     }
     fn set_battery(&mut self, s: u8) -> std::io::Result<()> {
@@ -161,7 +168,7 @@ impl World {
     fn rumble(&mut self, m: &Mac, level: [u8; 4]) {
         let now = self.now();
         let o = Output::Rumble { motors: 0x0f, level, timing: [0xff, 0, 0xeb] };
-        self.session.as_mut().unwrap().output(m, &o, &mut self.pads, now).unwrap();
+        self.pads.request(m, &o, now);
     }
 }
 
@@ -359,13 +366,268 @@ fn silent_microsoft_controller_is_used_anyway() {
     w.until("fallback", 20 * SEC, |w| w.phase(0) == Phase::Running && w.alive(&A));
 }
 
+// ---- wrong, late and missing news ------------------------------------------------------
+
+/// A controller that is connected and holds a button.
+fn holding(version: u8) -> World {
+    let mut w = known(version);
+    w.on(0);
+    w.run(2 * SEC);
+    w.pad(0, |c| c.input = buttons(0x10));
+    w.run(100 * MSEC);
+    assert_eq!(w.input(&A)[14], 1);
+    w
+}
+
+fn connected(w: &World) -> usize {
+    w.session.as_ref().unwrap().connected()
+}
+
+/// The controller works: what it does arrives, and what games want reaches it.
+fn works(w: &mut World) {
+    assert_eq!(connected(w), 1);
+    w.pad(0, |c| c.input = buttons(0x20));
+    w.rumble(&A, [1, 2, 3, 4]);
+    w.run(100 * MSEC);
+    assert_eq!(w.input(&A)[14], 2);
+    w.pad(0, |c| assert_eq!(c.rumbles.last().unwrap()[2..6], [1, 2, 3, 4]));
+    w.no_violations();
+}
+
+/// A frame as the dongle delivers it, with any slot number and sender.
+fn air(w: &World, slot: u8, from: Mac, kind: u8, payload: &[u8]) -> Vec<u8> {
+    let us = w.usb.dongle.borrow().mac();
+    let data = kind == 0x88;
+    let len = (if data { 26 } else { 24 } + payload.len()) as u32;
+    let mut f = vec![0u8; 32];
+    f[..4].copy_from_slice(&(u32::from(data) << 14).to_le_bytes());
+    f[4..8].copy_from_slice(&(len << 16 | u32::from(slot)).to_le_bytes());
+    f.extend([kind, u8::from(data), 0, 0]);
+    f.extend(us);
+    f.extend(from);
+    f.extend(us);
+    f.resize(32 + if data { 28 } else { 24 }, 0);
+    f.extend(payload);
+    wlan::frame_message(0, &f)
+}
+
+fn inject(w: &World, raw: Vec<u8>) {
+    w.usb.dongle.borrow_mut().inject(EP_IN_WLAN, raw);
+}
+
+#[test]
+fn false_report_of_a_lost_controller_does_no_harm() {
+    // With and without a steady stream of input to prove the report wrong.
+    for interval in [0, 8 * MSEC] {
+        let mut w = holding(2);
+        w.pad(0, |c| c.input_interval = interval);
+        w.usb.dongle.borrow_mut().report_lost(1);
+        w.run(60 * SEC);
+        works(&mut w);
+        assert_eq!(w.created(&A), 1);
+    }
+}
+
+#[test]
+fn late_report_of_a_lost_controller_spares_its_new_connection() {
+    for delay in [1, 30, 60, 100, 200, 400, 800] {
+        let mut w = holding(1);
+        w.pad(0, Controller::turn_on);
+        w.run(delay * MSEC);
+        w.usb.dongle.borrow_mut().report_lost(1);
+        w.run(60 * SEC);
+        works(&mut w);
+        assert_eq!(w.created(&A), 1);
+    }
+}
+
+#[test]
+fn controller_that_left_unnoticed_is_missed() {
+    let mut w = holding(2);
+    w.pad(0, Controller::vanish);
+    w.run(6 * SEC);
+    assert_eq!(connected(&w), 0);
+    assert_eq!(w.input(&A)[14], 0, "buttons released");
+    w.run(12 * SEC);
+    assert!(!w.alive(&A));
+    assert_eq!(w.session.as_ref().unwrap().slots_used(), 0);
+    assert_eq!(w.usb.dongle.borrow().led, Some(2));
+}
+
+#[test]
+fn controller_that_left_during_the_handshake_is_missed() {
+    let mut w = known(2);
+    // Not describing itself delays the handshake until it is gone.
+    w.pad(0, |c| c.mute = true);
+    w.pad(0, Controller::turn_on);
+    w.until("association", 5 * SEC, |w| connected(w) == 1);
+    w.run(500 * MSEC);
+    w.pad(0, Controller::vanish);
+    w.run(10 * SEC);
+    assert!(w.rec.dump().contains("handshake stalled"));
+    w.run(25 * SEC);
+    assert_eq!(w.session.as_ref().unwrap().slots_used(), 0);
+}
+
+#[test]
+fn silence_alone_does_not_disconnect_a_controller_that_never_answers_pings() {
+    let mut w = known(2);
+    w.pad(0, |c| c.ignores_pings = true);
+    w.on(0);
+    w.run(600 * SEC);
+    works(&mut w);
+    assert_eq!(w.created(&A), 1);
+}
+
+#[test]
+fn idle_controller_stays_connected_and_keeps_its_buttons() {
+    let mut w = holding(1);
+    w.run(600 * SEC);
+    assert_eq!(w.input(&A)[14], 1);
+    works(&mut w);
+}
+
+#[test]
+fn goodbye_without_a_disconnect_is_enough() {
+    let mut w = holding(2);
+    w.pad(0, Controller::vanish);
+    inject(&w, air(&w, 1, A, 0x88, &[3, 0x20, 9, 4, 0, 0, 0, 0]));
+    w.run(SEC);
+    assert_eq!((connected(&w), w.alive(&A)), (0, false));
+    assert_eq!(w.session.as_ref().unwrap().slots_used(), 0);
+}
+
+#[test]
+fn frames_belong_to_their_sender_whatever_the_slot_says() {
+    let mut w = holding(2);
+    let mut press = vec![0x20, 0, 9, 14];
+    press.extend(buttons(0x40));
+    // Someone else's data with our controller's slot number.
+    inject(&w, air(&w, 1, B, 0x88, &press));
+    inject(&w, air(&w, 1, B, 0xa0, &[8, 0]));
+    w.run(100 * MSEC);
+    assert_eq!(w.input(&A)[14], 1);
+    assert!(!w.alive(&B));
+    // Our controller's data with a wrong one.
+    inject(&w, air(&w, 7, A, 0x88, &press));
+    w.run(20 * MSEC);
+    assert_eq!(w.input(&A)[14], 8);
+    works(&mut w);
+}
+
+#[test]
+fn encryption_needs_a_key() {
+    let mut w = known(2);
+    w.pad(0, Controller::turn_on);
+    w.until("association", 5 * SEC, |w| connected(w) == 1);
+    inject(&w, air(&w, 1, A, 0x70, &[0x70, 0x10, 0, 0]));
+    w.until("connection", 10 * SEC, |w| w.ready(0));
+    w.run(SEC);
+    works(&mut w);
+}
+
+#[test]
+fn lost_rumble_commands_make_up_for_themselves() {
+    let mut w = holding(2);
+    let deaf = |w: &mut World, level| {
+        w.usb.dongle.borrow_mut().faults.drop = 1.0;
+        w.rumble(&A, level);
+        w.run(300 * MSEC);
+        w.usb.dongle.borrow_mut().faults.drop = 0.0;
+    };
+    deaf(&mut w, [0, 0, 50, 50]);
+    w.run(1100 * MSEC);
+    w.pad(0, |c| assert_eq!(c.rumbles.last().unwrap()[2..6], [0, 0, 50, 50]));
+    // While it lasts it is renewed in time, and no command lasts long by itself.
+    w.pad(0, |c| c.rumbles.clear());
+    w.run(10 * SEC);
+    w.pad(0, |c| {
+        assert!((9..=11).contains(&c.rumbles.len()), "{}", c.rumbles.len());
+        assert!(c.rumbles.iter().all(|r| r[7..] == [0, 0]), "no pause, no repeats");
+    });
+    // If every "stop" gets lost, nothing keeps the motors running.
+    w.pad(0, |c| c.rumbles.clear());
+    deaf(&mut w, [0; 4]);
+    w.run(10 * SEC);
+    w.pad(0, |c| assert!(c.rumbles.iter().all(|r| r[2..6] == [0; 4])));
+}
+
+#[test]
+fn rumble_ends_on_time_and_survives_a_reconnect() {
+    let mut w = holding(2);
+    let now = w.now();
+    let short = Output::Rumble { motors: 0x0f, level: [0, 0, 9, 9], timing: [30, 0, 0] };
+    w.pad(0, |c| c.rumbles.clear());
+    w.pads.request(&A, &short, now);
+    w.run(200 * MSEC);
+    w.pad(0, |c| assert_eq!((c.rumbles.len(), c.rumbles[0][6]), (1, 30)));
+    w.run(200 * MSEC);
+    w.pad(0, |c| assert_eq!(c.rumbles.last().unwrap()[2..6], [0; 4]));
+
+    w.rumble(&A, [0, 0, 70, 70]);
+    w.run(50 * MSEC);
+    w.pad(0, |c| {
+        c.turn_on();
+        c.rumbles.clear();
+    });
+    w.until("reconnect", 10 * SEC, |w| w.ready(0));
+    w.run(SEC);
+    w.pad(0, |c| assert_eq!(c.rumbles.last().unwrap()[2..6], [0, 0, 70, 70]));
+}
+
+#[test]
+fn rumble_requests_over_time() {
+    let mut r = pad::Rumble::default();
+    let ask = |r: &mut pad::Rumble, motors, timing, now| {
+        r.request(&Output::Rumble { motors, level: [10, 20, 30, 200], timing }, now);
+    };
+    ask(&mut r, 0b0001, [10, 20, 1], 0);
+    assert_eq!(r.at(0), ([0, 0, 0, 100], 100 * MSEC));
+    assert_eq!(r.at(150 * MSEC), ([0; 4], 300 * MSEC));
+    assert_eq!(r.at(350 * MSEC), ([0, 0, 0, 100], 400 * MSEC));
+    assert_eq!(r.at(600 * MSEC).0, [0; 4]);
+    ask(&mut r, 0b1000, [10, 0, 0], 350 * MSEC);
+    assert_eq!(r.at(360 * MSEC).0, [10, 0, 0, 100]);
+}
+
+#[test]
+fn gamepad_that_breaks_is_replaced_with_the_same_contents() {
+    let mut w = holding(2);
+    w.log.borrow_mut().get_mut(&A).unwrap().broken = true;
+    w.pad(0, |c| c.input = buttons(0x30));
+    w.run(100 * MSEC);
+    assert_eq!(w.created(&A), 2);
+    assert_eq!(w.input(&A)[14], 3);
+}
+
+#[test]
+fn radio_setup_that_got_lost_is_repeated() {
+    let mut w = holding(2);
+    w.usb.dongle.borrow_mut().wipe(0xc000, 128);
+    w.run(6 * SEC);
+    let d = w.usb.dongle.borrow();
+    let us = d.mac();
+    assert_eq!(d.bytes(0xc000 + 64, 8), wlan::beacon(&us, d.channel, false)[64..72]);
+}
+
+#[test]
+fn nobody_is_answered_until_the_radio_has_settled() {
+    let mut w = known(1);
+    let start = w.now();
+    w.pad(0, Controller::turn_on);
+    w.run(950 * MSEC);
+    assert_eq!(connected(&w), 0);
+    w.until("connection", 5 * SEC, |w| w.ready(0));
+    assert!(w.now() - start > SEC);
+}
+
 // ---- dongle failures -----------------------------------------------------------------
 
 #[test]
 fn dongle_restart_reconnects_and_keeps_gamepads() {
     let mut w = known(2);
     w.on(0);
-    w.pads.dongle_failed(w.now());
+    w.pads.dongle_failed();
     w.session = None;
     w.boot(Boot::Normal).unwrap();
     w.until("reconnect", 10 * SEC, |w| w.ready(0));

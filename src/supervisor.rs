@@ -34,9 +34,66 @@ enum Event {
     Stop,
 }
 
-struct Active {
+/// What the driver is doing. Exactly one of these at any time.
+enum Phase {
+    /// Looking for a dongle, next at `at`. `told`: the user knows that none is plugged in.
+    Searching { at: u64, told: bool },
+    Running(Box<Running>),
+    /// The dongle failed. Try again at `at`.
+    Retrying { at: u64 },
+    /// About to sleep. If that has not happened by `until`, go on.
+    Asleep { until: u64 },
+}
+
+struct Running {
     session: Session<NusbDongle>,
     started: u64,
+    /// Late events from an earlier attempt carry another number and are ignored.
+    generation: u64,
+}
+
+/// What went wrong recently and what that means for the next attempt.
+#[derive(Default)]
+struct Recovery {
+    failures: u32,
+    reconnects: u32,
+    /// Firmware that died cannot be trusted to restart. Set until it has been loaded again.
+    reload: bool,
+    last_error: Option<String>,
+}
+
+impl Recovery {
+    fn step(&self) -> u32 {
+        self.failures % 6
+    }
+
+    fn wants_usb_reset(&self) -> bool {
+        self.step() == 5
+    }
+
+    fn boot(&self) -> Boot {
+        if self.reload || (3..5).contains(&self.step()) { Boot::Reload } else { Boot::Normal }
+    }
+
+    fn booted(&mut self, how: Boot, result: &Result<()>) {
+        // After an upload the dongle may leave the bus and return with the firmware running.
+        if how == Boot::Reload && matches!(result, Ok(()) | Err(Error::Gone)) {
+            self.reload = false;
+        }
+    }
+
+    /// Returns how long to wait before the next attempt.
+    fn failed(&mut self, e: &Error) -> u64 {
+        if *e == Error::Gone && self.reconnects < FREE_RECONNECTS {
+            self.reconnects += 1;
+            return SEC / 2;
+        }
+        self.reload |= matches!(e, Error::Unhealthy(_));
+        self.failures += 1;
+        self.last_error = Some(e.to_string());
+        // 0.5 s, 1 s, 2 s ... 30 s
+        ((SEC / 2) << (self.failures - 1).min(6)).min(30 * SEC)
+    }
 }
 
 pub struct Supervisor {
@@ -45,17 +102,10 @@ pub struct Supervisor {
     tx: Sender<Event>,
     rx: Receiver<Event>,
     pads: Pads,
-    active: Option<Active>,
-    /// Identifies the current session, so late events from an old one are ignored.
+    phase: Phase,
+    recovery: Recovery,
+    /// Number of the latest attempt to start.
     generation: u64,
-    next_attempt: u64,
-    failures: u32,
-    reconnects: u32,
-    /// Firmware that died cannot be trusted to restart: load it again.
-    reload: bool,
-    last_error: Option<String>,
-    missing_logged: bool,
-    suspended_until: Option<u64>,
     saved_channel: Option<u8>,
     clock_gap: i64,
 }
@@ -93,15 +143,9 @@ impl Supervisor {
             tx,
             rx,
             pads,
-            active: None,
+            phase: Phase::Searching { at: 0, told: false },
+            recovery: Recovery::default(),
             generation: 0,
-            next_attempt: 0,
-            failures: 0,
-            reconnects: 0,
-            reload: false,
-            last_error: None,
-            missing_logged: false,
-            suspended_until: None,
             saved_channel,
             clock_gap: sleep_clock(),
         }
@@ -134,9 +178,9 @@ impl Supervisor {
         loop {
             notify("WATCHDOG=1");
             let now = self.rec.now();
-            let wake = match &self.active {
-                Some(a) => a.session.next_wake(now),
-                None => now + SEC / 4,
+            let wake = match &self.phase {
+                Phase::Running(r) => r.session.next_wake(&self.pads, now),
+                _ => now + SEC / 4,
             };
             match self.rx.recv_timeout(Duration::from_micros(wake.saturating_sub(now))) {
                 Ok(Event::Stop) => break,
@@ -149,7 +193,7 @@ impl Supervisor {
 
         self.log(Level::Info, "stopping");
         self.controllers_off();
-        self.active = None;
+        self.phase = Phase::Searching { at: u64::MAX, told: true };
         self.pads.clear();
         let _ = std::fs::remove_file(crate::config::SOCKET_PATH);
         Ok(())
@@ -158,16 +202,23 @@ impl Supervisor {
     fn event(&mut self, e: Event) {
         let now = self.rec.now();
         let result = match e {
-            Event::Usb(generation, ep, data) => match &mut self.active {
-                Some(a) if generation == self.generation => a.session.usb_data(ep, &data, &mut self.pads, now),
+            Event::Usb(generation, ep, data) => match &mut self.phase {
+                Phase::Running(r) if r.generation == generation => {
+                    r.session.usb_data(ep, &data, &mut self.pads, now)
+                }
                 _ => Ok(()),
             },
-            Event::UsbError(generation, e) if generation == self.generation => Err(e),
-            Event::UsbError(..) | Event::Stop => Ok(()),
-            Event::Pad(mac, out) => match &mut self.active {
-                Some(a) => a.session.output(&mac, &out, &mut self.pads, now),
-                None => Ok(()),
+            Event::UsbError(generation, e) => match &self.phase {
+                Phase::Running(r) if r.generation == generation => Err(e),
+                _ => Ok(()),
             },
+            Event::Stop => Ok(()),
+            // Carried out by the session's next `tick`, which follows every event, or once
+            // the controller is back.
+            Event::Pad(mac, out) => {
+                self.pads.request(&mac, &out, now);
+                Ok(())
+            }
             Event::Control(r, reply) => {
                 let (text, result) = self.request(r, now);
                 let _ = reply.send(text);
@@ -181,20 +232,18 @@ impl Supervisor {
 
     fn housekeeping(&mut self) {
         let now = self.rec.now();
-        if let Some(a) = &mut self.active {
-            if let Err(e) = a.session.tick(&mut self.pads, now) {
+        if let Phase::Running(r) = &mut self.phase {
+            let result = r.session.tick(&mut self.pads, now);
+            let stable = now > r.started + STABLE_AFTER;
+            let channel = r.session.good_channel.take();
+            if let Err(e) = result {
                 self.session_failed(e);
-            } else {
-                let stable = now > a.started + STABLE_AFTER;
-                let channel = a.session.good_channel.take();
-                if stable && self.failures > 0 {
-                    self.failures = 0;
-                    self.last_error = None;
-                }
-                if channel.is_some() && channel != self.saved_channel {
-                    self.saved_channel = channel;
-                    self.save_channel();
-                }
+            } else if stable && self.recovery.failures > 0 {
+                self.recovery = Recovery::default();
+            }
+            if channel.is_some() && channel != self.saved_channel {
+                self.saved_channel = channel;
+                self.save_channel();
             }
         }
         self.pads.tick(now);
@@ -204,18 +253,20 @@ impl Supervisor {
             self.log(Level::Info, format!("machine slept for {} s", gap - self.clock_gap));
             self.clock_gap = gap;
             // Normally "resume" does this. This covers a missing sleep hook.
-            if self.active.is_some() {
-                self.close("restarting after sleep");
+            if matches!(self.phase, Phase::Running(_)) {
+                self.log(Level::Info, "restarting after sleep");
+                self.pads.dongle_failed();
             }
-            self.suspended_until = None;
-            self.next_attempt = now;
+            self.phase = Phase::Searching { at: now, told: false };
         }
-        if self.suspended_until.is_some_and(|t| now >= t) {
-            self.log(Level::Warn, "expected to sleep but did not, continuing");
-            self.suspended_until = None;
-        }
-        if self.active.is_none() && self.suspended_until.is_none() && now >= self.next_attempt {
-            self.try_start();
+        match self.phase {
+            Phase::Asleep { until } if now >= until => {
+                self.log(Level::Warn, "expected to sleep but did not, continuing");
+                self.phase = Phase::Searching { at: now, told: false };
+            }
+            Phase::Searching { at, told } if now >= at => self.try_start(told),
+            Phase::Retrying { at } if now >= at => self.try_start(false),
+            _ => {}
         }
     }
 
@@ -229,29 +280,28 @@ impl Supervisor {
 
     // ---- starting and failing --------------------------------------------------------
 
-    fn try_start(&mut self) {
-        let now = self.rec.now();
-        self.next_attempt = now + SCAN_INTERVAL;
+    fn try_start(&mut self, told: bool) {
+        let at = self.rec.now() + SCAN_INTERVAL;
         let found = match nusb::list_devices().wait() {
             Ok(mut l) => l.find(|d| d.vendor_id() == VENDOR && PRODUCTS.contains(&d.product_id())),
             Err(e) => {
                 self.log(Level::Warn, format!("cannot list USB devices: {e}"));
+                self.phase = Phase::Searching { at, told };
                 return;
             }
         };
         let Some(info) = found else {
-            if !self.missing_logged {
-                self.missing_logged = true;
+            if !told {
                 self.log(Level::Info, "waiting for a dongle to be plugged in");
             }
+            self.phase = Phase::Searching { at, told: true };
             return;
         };
-        self.missing_logged = false;
         match self.start(&info) {
             Ok(session) => {
-                let started = self.rec.now();
-                self.active = Some(Active { session, started });
-                self.reconnects = 0;
+                let (started, generation) = (self.rec.now(), self.generation);
+                self.phase = Phase::Running(Box::new(Running { session, started, generation }));
+                self.recovery.reconnects = 0;
                 notify("STATUS=Dongle running");
             }
             Err(e) => self.session_failed(e),
@@ -260,7 +310,6 @@ impl Supervisor {
 
     fn start(&mut self, info: &DeviceInfo) -> Result<Session<NusbDongle>> {
         self.generation += 1;
-        let step = self.failures % 6;
         self.log(
             Level::Info,
             format!("starting dongle {:04x}:{:04x} at {}", info.vendor_id(), info.product_id(), info.sysfs_path().display()),
@@ -274,20 +323,21 @@ impl Supervisor {
         if let Some(d) = &foreign {
             self.log(Level::Warn, format!("taking the dongle over from kernel driver {d}"));
         }
-        if step == 5 {
+        if self.recovery.wants_usb_reset() {
             self.log(Level::Warn, "resetting the dongle's USB connection");
             let dev = info.open().wait().map_err(|e| Error::Usb(e.to_string()))?;
             dev.reset().wait().map_err(|e| Error::Usb(e.to_string()))?;
             // Move past this step, and look for the dongle again without a long pause.
-            self.failures += 1;
-            self.reconnects = 0;
+            self.recovery.failures += 1;
+            self.recovery.reconnects = 0;
             return Err(Error::Gone);
         }
         self.tune(info);
-        let boot = if self.reload || foreign.is_some() || (3..5).contains(&step) { Boot::Reload } else { Boot::Normal };
+        let how = if foreign.is_some() { Boot::Reload } else { self.recovery.boot() };
         let mut radio = Radio::new(NusbDongle::open(info, self.rec.clone())?, self.rec.clone());
-        self.reload = false;
-        radio.boot(&image, boot)?;
+        let booted = radio.boot(&image, how);
+        self.recovery.booted(how, &booted);
+        booted?;
         let (g, data_tx, err_tx) = (self.generation, self.tx.clone(), self.tx.clone());
         radio.usb.start_readers(
             move |ep, data| {
@@ -342,32 +392,17 @@ impl Supervisor {
     }
 
     fn session_failed(&mut self, e: Error) {
-        let now = self.rec.now();
-        self.active = None;
-        self.generation += 1;
-        self.pads.dongle_failed(now);
-        if e == Error::Gone && self.reconnects < FREE_RECONNECTS {
-            self.reconnects += 1;
+        let failures_before = self.recovery.failures;
+        let delay = self.recovery.failed(&e);
+        self.phase = Phase::Retrying { at: self.rec.now() + delay };
+        self.pads.dongle_failed();
+        if self.recovery.failures == failures_before {
             self.log(Level::Info, "dongle left the USB bus, looking for it again");
-            self.next_attempt = now + SEC / 2;
             return;
         }
-        self.reload = matches!(e, Error::Unhealthy(_));
-        self.failures += 1;
-        // 0.5 s, 1 s, 2 s ... 30 s
-        let delay = ((SEC / 2) << (self.failures - 1).min(6)).min(30 * SEC);
-        self.next_attempt = now + delay;
-        self.last_error = Some(e.to_string());
-        self.log(Level::Error, format!("{e}; attempt {} in {:.1} s", self.failures + 1, delay as f64 / SEC as f64));
+        let next = self.recovery.failures + 1;
+        self.log(Level::Error, format!("{e}; attempt {next} in {:.1} s", delay as f64 / SEC as f64));
         notify(&format!("STATUS=Recovering: {e}"));
-    }
-
-    fn close(&mut self, why: &str) {
-        self.log(Level::Info, why);
-        self.active = None;
-        self.generation += 1;
-        let now = self.rec.now();
-        self.pads.dongle_failed(now);
     }
 
     // ---- requests --------------------------------------------------------------------
@@ -375,29 +410,29 @@ impl Supervisor {
     /// Turn controllers off and wait briefly for them to leave.
     fn controllers_off(&mut self) {
         let deadline = self.rec.now() + 2 * SEC;
-        if let Some(a) = &mut self.active
-            && a.session.connected() > 0
-            && a.session.power_off_all().is_err()
+        if let Phase::Running(r) = &mut self.phase
+            && r.session.slots_used() > 0
+            && r.session.power_off_all().is_err()
         {
             return;
         }
-        while let Some(a) = &mut self.active {
+        while let Phase::Running(r) = &mut self.phase {
             let now = self.rec.now();
-            if a.session.connected() == 0 || now >= deadline {
+            if r.session.slots_used() == 0 || now >= deadline {
                 return;
             }
-            match self.rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Event::Usb(g, ep, data)) if g == self.generation => {
-                    if a.session.usb_data(ep, &data, &mut self.pads, now).is_err() {
-                        return;
-                    }
-                }
-                Ok(Event::UsbError(g, _)) if g == self.generation => return,
+            let result = match self.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Event::Usb(g, ep, data)) if g == r.generation => r.session.usb_data(ep, &data, &mut self.pads, now),
+                Ok(Event::UsbError(g, _)) if g == r.generation => return,
                 Ok(Event::Control(_, reply)) => {
                     let _ = reply.send("busy\n".into());
+                    Ok(())
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
-                _ => {}
+                _ => Ok(()),
+            };
+            if result.and_then(|()| r.session.tick(&mut self.pads, now)).is_err() {
+                return;
             }
         }
     }
@@ -418,43 +453,40 @@ impl Supervisor {
                 text.push_str(&self.rec.dump());
                 (text, Ok(()))
             }
-            Request::PairOn | Request::PairOff => match &mut self.active {
-                Some(a) => match a.session.set_pairing(r == Request::PairOn, now) {
+            Request::PairOn | Request::PairOff => match &mut self.phase {
+                Phase::Running(a) => match a.session.set_pairing(r == Request::PairOn, now) {
                     Ok(()) => (ok(), Ok(())),
                     Err(e) => (format!("{e}\n"), Err(e)),
                 },
-                None => (NO_DONGLE.into(), Ok(())),
+                _ => (NO_DONGLE.into(), Ok(())),
             },
-            Request::PowerOff => match &mut self.active {
-                Some(a) => {
+            Request::PowerOff => match &mut self.phase {
+                Phase::Running(a) => {
                     let r = a.session.power_off_all();
                     (ok(), r)
                 }
-                None => (NO_DONGLE.into(), Ok(())),
+                _ => (NO_DONGLE.into(), Ok(())),
             },
             Request::Suspend => {
                 self.log(Level::Info, "machine is going to sleep");
                 self.controllers_off();
                 if self.cfg.wake
-                    && let Some(a) = &mut self.active
+                    && let Phase::Running(a) = &mut self.phase
                     && let Err(e) = a.session.radio.prepare_sleep()
                 {
                     self.log(Level::Warn, format!("wake-up by controller not armed: {e}"));
                 }
-                self.active = None;
-                self.generation += 1;
+                self.phase = Phase::Asleep { until: self.rec.now() + SUSPEND_LIMIT };
                 self.pads.clear();
-                self.suspended_until = Some(self.rec.now() + SUSPEND_LIMIT);
                 (ok(), Ok(()))
             }
             Request::Resume => {
                 self.log(Level::Info, "machine woke up");
-                self.suspended_until = None;
                 self.clock_gap = sleep_clock();
-                if self.active.is_none() {
-                    self.failures = 0;
-                    self.reconnects = 0;
-                    self.next_attempt = now;
+                if !matches!(self.phase, Phase::Running(_)) {
+                    // Keep a pending firmware reload: sleeping does not repair anything.
+                    self.recovery = Recovery { reload: self.recovery.reload, ..Recovery::default() };
+                    self.phase = Phase::Searching { at: now, told: false };
                 }
                 (ok(), Ok(()))
             }
@@ -463,13 +495,15 @@ impl Supervisor {
 
     fn status(&self) -> String {
         let mut s = format!("rusted-xone {}\n", env!("CARGO_PKG_VERSION"));
-        match (&self.active, self.suspended_until) {
-            (Some(a), _) => s.push_str(&a.session.status()),
-            (None, Some(_)) => s.push_str("dongle: stopped for sleep\n"),
-            (None, None) if self.missing_logged => s.push_str("dongle: not plugged in\n"),
-            (None, None) => s.push_str(&format!("dongle: not running, {} failed attempts\n", self.failures)),
+        match &self.phase {
+            Phase::Running(r) => s.push_str(&r.session.status()),
+            Phase::Asleep { .. } => s.push_str("dongle: stopped for sleep\n"),
+            Phase::Searching { .. } => s.push_str("dongle: not plugged in\n"),
+            Phase::Retrying { .. } => {
+                s.push_str(&format!("dongle: not running, {} failed attempts\n", self.recovery.failures));
+            }
         }
-        if let Some(e) = &self.last_error {
+        if let Some(e) = &self.recovery.last_error {
             s.push_str(&format!("last error: {e}\n"));
         }
         s.push_str(&format!("virtual gamepads: {}\n", self.pads.len()));
@@ -481,4 +515,40 @@ impl Supervisor {
 fn interface_name(info: &DeviceInfo) -> String {
     let dev = info.sysfs_path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     format!("{dev}:1.0")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_needed_reload_is_not_forgotten_when_an_attempt_fails() {
+        let mut r = Recovery::default();
+        r.failed(&Error::Unhealthy("dead".into()));
+        assert_eq!(r.boot(), Boot::Reload);
+        // The dongle could not even be opened, then the upload got stuck.
+        r.failed(&Error::Usb("busy".into()));
+        assert_eq!(r.boot(), Boot::Reload);
+        let stuck = Err(Error::Timeout("firmware upload"));
+        r.booted(Boot::Reload, &stuck);
+        r.failed(&Error::Timeout("firmware upload"));
+        assert_eq!(r.boot(), Boot::Reload);
+        r = Recovery { reload: true, ..Recovery::default() };
+        r.booted(Boot::Reload, &Ok(()));
+        assert_eq!(r.boot(), Boot::Normal);
+    }
+
+    #[test]
+    fn recovery_escalates_and_waits_longer() {
+        let mut r = Recovery::default();
+        for _ in 0..FREE_RECONNECTS {
+            assert_eq!((r.failed(&Error::Gone), r.failures), (SEC / 2, 0));
+        }
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            seen.push((r.boot() == Boot::Reload, r.wants_usb_reset()));
+            assert!(r.failed(&Error::Usb("x".into())) <= 30 * SEC);
+        }
+        assert_eq!(seen[2..6], [(false, false), (true, false), (true, false), (false, true)]);
+    }
 }

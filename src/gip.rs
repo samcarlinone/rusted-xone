@@ -6,7 +6,6 @@
 
 use crate::auth::{Auth, Step};
 use crate::recorder::{Level, Recorder, hex};
-use std::collections::VecDeque;
 
 const SEC: u64 = 1_000_000;
 const MSEC: u64 = 1_000;
@@ -49,6 +48,18 @@ const AUTH_ATTEMPTS: u32 = 10;
 /// The controller firmware misbehaves when rumble packets come closer than this.
 const RUMBLE_INTERVAL: u64 = 10 * MSEC;
 const RUMBLE_STOP_REPEAT: u64 = 100 * MSEC;
+/// Motors stop by themselves unless told to go on, so that nothing we fail to say can leave
+/// them running. A renewal is due well before the longest run of a single command, 2.55 s.
+const RUMBLE_RENEW: u64 = SEC;
+const RUMBLE_UNIT: u64 = 10 * MSEC;
+
+/// Ask a controller for a sign of life after this much silence.
+const QUIET: u64 = 2 * SEC;
+const PING_INTERVAL: u64 = SEC / 2;
+/// Unanswered requests after which a controller that used to answer is considered silent.
+const PINGS: u32 = 5;
+/// The handshake demands answers all the time, so silence during it needs no further proof.
+const HANDSHAKE_SILENCE: u64 = 20 * SEC;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
@@ -175,14 +186,38 @@ pub enum Event {
     Off,
     /// It never introduced itself, despite several requests.
     Unresponsive,
+    /// It used to answer and no longer does. Repeated until it is heard again.
+    Silent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+/// How far the conversation has got. Whatever only matters in one phase lives inside it, so
+/// leaving a phase cannot leave anything behind.
+enum Phase {
     /// Waiting for the controller to identify itself.
-    Identifying { asked: u64, attempts: u32 },
-    Ready,
-    Dead,
+    Greeting { asked: u64, attempts: u32 },
+    Handshake(Box<Handshake>),
+    /// The key is known on both sides, but the controller has not asked to use it yet. Until
+    /// then, "handshake complete" is repeated `left` more times.
+    Confirming { again: u64, left: u32 },
+    Encrypted,
+    /// The handshake never worked out. Controllers can be used without it.
+    Plain,
+}
+
+struct Handshake {
+    auth: Auth,
+    sending: Sending,
+    /// When the controller last contributed something.
+    progress: u64,
+    attempt: u32,
+}
+
+enum Sending {
+    Nothing,
+    Message(Outgoing),
+    /// Nobody acknowledges the end marker of a long message, and without it the controller
+    /// never looks at the message. So repeat it `left` more times.
+    EndMarker { header: Header, again: u64, left: u32 },
 }
 
 struct Incoming {
@@ -201,14 +236,57 @@ struct Outgoing {
     attempts: u32,
 }
 
-#[derive(Default)]
-struct Rumble {
-    /// Left trigger, right trigger, strong, weak: 0-100.
+impl Outgoing {
+    /// What to send next, given what has been acknowledged.
+    fn packets(&self) -> Vec<(Header, Vec<u8>)> {
+        let total = self.data.len();
+        let base = Header {
+            command: self.command,
+            options: OPT_INTERNAL | OPT_CHUNK,
+            sequence: self.sequence,
+            length: 0,
+            offset: 0,
+        };
+        if total <= MAX_PAYLOAD {
+            return vec![(Header { options: OPT_INTERNAL | OPT_ACK, length: total, ..base }, self.data.clone())];
+        }
+        if self.acked == 0 {
+            // The first chunk announces the total length and must be acknowledged alone.
+            let options = base.options | OPT_CHUNK_START | OPT_ACK;
+            let h = Header { options, length: MAX_PAYLOAD, offset: total, ..base };
+            return vec![(h, self.data[..MAX_PAYLOAD].to_vec())];
+        }
+        let chunks: Vec<_> = self.data[self.acked..].chunks(MAX_PAYLOAD).take(CHUNK_BURST).collect();
+        let mut offset = self.acked;
+        let mut packets = Vec::new();
+        for (i, c) in chunks.iter().enumerate() {
+            let ack = if i + 1 == chunks.len() { OPT_ACK } else { 0 };
+            packets.push((Header { options: base.options | ack, length: c.len(), offset, ..base }, c.to_vec()));
+            offset += c.len();
+        }
+        packets
+    }
+}
+
+/// What we last told the motors.
+struct Motors {
     level: [u8; 4],
-    timing: [u8; 3],
-    dirty: bool,
-    last_sent: u64,
-    repeat_stop_at: Option<u64>,
+    at: u64,
+    /// When to say it again.
+    again: Option<u64>,
+}
+
+/// What we know about whether the controller is still there.
+struct Life {
+    /// When it last sent anything, or when it connected.
+    heard: u64,
+    spoke: bool,
+    /// It has answered a ping before, so silence means something.
+    answers: bool,
+    next_ping: u64,
+    /// Pings since it was last heard, and since it connected.
+    unanswered: u32,
+    pings: u32,
 }
 
 pub struct Packet {
@@ -218,23 +296,15 @@ pub struct Packet {
 pub struct Link {
     name: String,
     rec: Recorder,
-    state: State,
+    phase: Phase,
+    life: Life,
     sequence: u8,
     led: u8,
     incoming: Option<Incoming>,
-    outgoing: Option<Outgoing>,
-    /// The end marker of the last long message, when to repeat it and how often. Nobody
-    /// acknowledges it, and without it the controller never looks at the message.
-    end_marker: Option<(Header, u64, u32)>,
-    queue: VecDeque<(u8, Vec<u8>)>,
     send: Vec<Packet>,
     events: Vec<Event>,
-    auth: Auth,
-    auth_activity: Option<u64>,
-    auth_attempts: u32,
-    /// Next time to repeat "handshake complete", and how often we still will.
-    complete_again: Option<(u64, u32)>,
-    rumble: Rumble,
+    /// `None` until the first command, which clears what an earlier connection left running.
+    motors: Option<Motors>,
     accessory_seen: bool,
     vendor: u16,
 }
@@ -245,20 +315,14 @@ impl Link {
             name,
             rec,
             // The controller normally speaks first. If not, `tick` asks after a while.
-            state: State::Identifying { asked: now + SEC, attempts: 0 },
+            phase: Phase::Greeting { asked: now + SEC, attempts: 0 },
+            life: Life { heard: now, spoke: false, answers: false, next_ping: now, unanswered: 0, pings: 0 },
             sequence: 0,
             led,
             incoming: None,
-            outgoing: None,
-            end_marker: None,
-            queue: VecDeque::new(),
             send: Vec::new(),
             events: Vec::new(),
-            auth: Auth::new(),
-            auth_activity: None,
-            auth_attempts: 0,
-            complete_again: None,
-            rumble: Rumble::default(),
+            motors: None,
             accessory_seen: false,
             vendor: 0,
         }
@@ -266,6 +330,18 @@ impl Link {
 
     fn log(&self, level: Level, msg: impl AsRef<str>) {
         self.rec.log(level, "gip", format!("{}: {}", self.name, msg.as_ref()));
+    }
+
+    /// Whether it has sent anything since it connected.
+    pub fn spoke(&self) -> bool {
+        self.life.spoke
+    }
+    /// Whether it introduced itself and can be used.
+    pub fn is_ready(&self) -> bool {
+        !matches!(self.phase, Phase::Greeting { .. })
+    }
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self.phase, Phase::Encrypted)
     }
 
     pub fn take_packets(&mut self) -> Vec<Packet> {
@@ -295,51 +371,17 @@ impl Link {
     }
 
     /// Send a message of any size that the controller must acknowledge.
-    fn message(&mut self, command: u8, payload: Vec<u8>, now: u64) {
-        self.queue.push_back((command, payload));
-        self.start_next_message(now);
-    }
-
-    fn start_next_message(&mut self, now: u64) {
-        if self.outgoing.is_some() {
-            return;
-        }
-        let Some((command, data)) = self.queue.pop_front() else {
-            return;
-        };
+    fn message(&mut self, command: u8, data: Vec<u8>, now: u64) {
         let sequence = self.next_sequence();
-        self.end_marker = None;
-        self.outgoing = Some(Outgoing { command, sequence, data, acked: 0, last_activity: now, attempts: 1 });
-        self.send_chunks();
+        if let Phase::Handshake(h) = &mut self.phase {
+            let o = Outgoing { command, sequence, data, acked: 0, last_activity: now, attempts: 1 };
+            let packets = o.packets();
+            h.sending = Sending::Message(o);
+            self.put_all(packets);
+        }
     }
 
-    fn send_chunks(&mut self) {
-        let Some(o) = &self.outgoing else {
-            return;
-        };
-        let total = o.data.len();
-        let base = Header { command: o.command, options: OPT_INTERNAL | OPT_CHUNK, sequence: o.sequence, length: 0, offset: 0 };
-        let mut packets = Vec::new();
-        if total <= MAX_PAYLOAD {
-            packets.push((Header { options: OPT_INTERNAL | OPT_ACK, length: total, ..base }, o.data.clone()));
-        } else if o.acked == 0 {
-            // The first chunk announces the total length and must be acknowledged alone.
-            let h = Header {
-                options: base.options | OPT_CHUNK_START | OPT_ACK,
-                length: MAX_PAYLOAD,
-                offset: total,
-                ..base
-            };
-            packets.push((h, o.data[..MAX_PAYLOAD].to_vec()));
-        } else {
-            let chunks: Vec<_> = o.data[o.acked..].chunks(MAX_PAYLOAD).take(CHUNK_BURST).collect();
-            let mut offset = o.acked;
-            for (i, c) in chunks.iter().enumerate() {
-                let ack = if i + 1 == chunks.len() { OPT_ACK } else { 0 };
-                packets.push((Header { options: base.options | ack, length: c.len(), offset, ..base }, c.to_vec()));
-                offset += c.len();
-            }
-        }
+    fn put_all(&mut self, packets: Vec<(Header, Vec<u8>)>) {
         for (h, p) in packets {
             self.put(h, &p);
         }
@@ -365,6 +407,9 @@ impl Link {
 
     /// Process one frame, which may hold several packets.
     pub fn receive(&mut self, frame: &[u8], now: u64) {
+        self.life.heard = now;
+        self.life.spoke = true;
+        self.life.unanswered = 0;
         let mut rest = frame;
         while rest.len() > 3 {
             let parsed = Header::decode(rest).and_then(|(h, n)| Some((h, rest.get(n..n + h.length)?, n)));
@@ -490,17 +535,17 @@ impl Link {
             CMD_ANNOUNCE => self.announced(p, now),
             CMD_IDENTIFY => self.identified(p, now),
             CMD_ACK => self.acknowledged(p, now),
-            CMD_AUTH
-                if self.auth_activity.is_some() => {
-                    self.auth_activity = Some(now);
-                    let step = self.auth.receive(p);
+            CMD_AUTH => {
+                if let Phase::Handshake(h) = &mut self.phase {
+                    h.progress = now;
+                    let step = h.auth.receive(p);
                     if step != Step::Wait {
                         // The answer proves that our message arrived, acknowledged or not.
-                        self.outgoing = None;
-                        self.end_marker = None;
+                        h.sending = Sending::Nothing;
                     }
                     self.auth_step(step, now);
                 }
+            }
             _ => {}
         }
     }
@@ -519,28 +564,27 @@ impl Link {
                 word(16)
             ),
         );
-        match self.state {
+        match self.phase {
             // Our request may still be in flight.
-            State::Identifying { asked, attempts } if attempts > 0 && now < asked + 200 * MSEC => {}
-            State::Identifying { attempts, .. } => self.ask_identity(attempts, now),
+            Phase::Greeting { asked, attempts } if attempts > 0 && now < asked + 200 * MSEC => {}
+            Phase::Greeting { attempts, .. } => self.ask_identity(attempts, now),
             // It missed that it is in use. Had it restarted, it would have associated again,
             // which creates a new link. The handshake must not be repeated here: over an
             // encrypted connection, that can leave the two sides with different keys.
-            State::Ready => {
+            _ => {
                 self.log(Level::Info, "controller still waiting, repeating setup");
                 self.power_on();
             }
-            State::Dead => self.ask_identity(0, now),
         }
     }
 
     fn ask_identity(&mut self, attempts: u32, now: u64) {
-        self.state = State::Identifying { asked: now, attempts: attempts + 1 };
+        self.phase = Phase::Greeting { asked: now, attempts: attempts + 1 };
         self.simple(CMD_IDENTIFY, OPT_INTERNAL, &[]);
     }
 
     fn identified(&mut self, p: &[u8], now: u64) {
-        if !matches!(self.state, State::Identifying { .. }) {
+        if self.is_ready() {
             return;
         }
         let classes = device_classes(p);
@@ -557,64 +601,59 @@ impl Link {
     }
 
     fn make_ready(&mut self, now: u64) {
-        self.state = State::Ready;
         self.power_on();
-        // Clears any rumble left over from a previous connection.
-        self.rumble.timing = [0xff, 0, 0xeb];
-        self.rumble.dirty = true;
         self.events.push(Event::Ready);
-        self.start_auth(now);
-        self.flush_rumble(now);
+        self.start_auth(1, now);
     }
 
     fn acknowledged(&mut self, p: &[u8], now: u64) {
-        let (Some(o), &[_, command, _, lo, hi, ..]) = (&mut self.outgoing, p) else {
+        let &[_, command, _, lo, hi, ..] = p else {
             return;
         };
-        if command != o.command {
+        if command == CMD_LED {
+            self.life.answers = true;
             return;
         }
+        let Phase::Handshake(h) = &mut self.phase else {
+            return;
+        };
+        let Sending::Message(o) = &mut h.sending else {
+            return;
+        };
         let received = usize::from(u16::from_le_bytes([lo, hi]));
-        if received > o.data.len() {
-            return;
-        }
         // An acknowledgement that brings nothing new is a duplicate; the timer covers losses.
-        if received <= o.acked {
+        if command != o.command || received > o.data.len() || received <= o.acked {
             return;
         }
         o.acked = received;
         o.last_activity = now;
         o.attempts = 1;
         if received < o.data.len() {
-            self.send_chunks();
-            return;
+            let packets = o.packets();
+            self.put_all(packets);
+        } else if received <= MAX_PAYLOAD {
+            h.sending = Sending::Nothing;
+        } else {
+            // An empty chunk marks the end.
+            let header = Header {
+                command: o.command,
+                options: OPT_INTERNAL | OPT_CHUNK,
+                sequence: o.sequence,
+                length: 0,
+                offset: received,
+            };
+            h.sending = Sending::EndMarker { header, again: now + CHUNK_RETRY, left: 3 };
+            self.put(header, &[]);
         }
-        if received <= MAX_PAYLOAD {
-            self.outgoing = None;
-            self.start_next_message(now);
-            return;
-        }
-        // An empty chunk marks the end.
-        let end = Header {
-            command: o.command,
-            options: OPT_INTERNAL | OPT_CHUNK,
-            sequence: o.sequence,
-            length: 0,
-            offset: received,
-        };
-        self.outgoing = None;
-        self.end_marker = Some((end, now + CHUNK_RETRY, 3));
-        self.put(end, &[]);
-        self.start_next_message(now);
     }
 
     // ---- handshake -------------------------------------------------------------------
 
-    fn start_auth(&mut self, now: u64) {
-        self.auth = Auth::new();
-        self.auth_activity = Some(now);
-        self.auth_attempts += 1;
-        let step = self.auth.start();
+    fn start_auth(&mut self, attempt: u32, now: u64) {
+        let mut auth = Auth::new();
+        let step = auth.start();
+        self.phase =
+            Phase::Handshake(Box::new(Handshake { auth, sending: Sending::Nothing, progress: now, attempt }));
         self.auth_step(step, now);
     }
 
@@ -623,10 +662,9 @@ impl Link {
             Step::Wait => {}
             Step::Send(p) => self.message(CMD_AUTH, p, now),
             Step::Done(key) => {
-                self.auth_activity = None;
                 self.log(Level::Info, "handshake complete");
+                self.phase = Phase::Confirming { again: now + SEC, left: 5 };
                 self.simple(CMD_AUTH, OPT_INTERNAL, &[1, 0]);
-                self.complete_again = Some((now + SEC, 5));
                 self.events.push(Event::SessionKey(key));
             }
             Step::Failed(why) => {
@@ -636,123 +674,166 @@ impl Link {
         }
     }
 
+    /// The controller wants to switch to encryption. Returns whether we can: without a key
+    /// from a finished handshake, the request is a leftover or a mistake.
+    pub fn encryption_requested(&mut self, now: u64) -> bool {
+        match self.phase {
+            Phase::Encrypted => true,
+            Phase::Confirming { .. } => {
+                self.phase = Phase::Encrypted;
+                self.life.next_ping = now + PING_INTERVAL;
+                true
+            }
+            _ => false,
+        }
+    }
+
     // ---- output ----------------------------------------------------------------------
 
-    /// Apply a rumble request: which motors to change (bit 0 weak, 1 strong, 2 right trigger,
-    /// 3 left trigger), levels in the order left trigger, right trigger, strong, weak, and
-    /// duration, delay, repeat.
-    pub fn rumble(&mut self, motors: u8, level: [u8; 4], timing: [u8; 3], now: u64) {
-        for (i, bit) in [3, 2, 1, 0].into_iter().enumerate() {
-            if motors & 1 << bit != 0 {
-                self.rumble.level[i] = level[i].min(100);
-            }
-        }
-        self.rumble.timing = timing;
-        self.rumble.dirty = true;
-        self.flush_rumble(now);
-    }
-
-    fn flush_rumble(&mut self, now: u64) {
-        let r = &mut self.rumble;
-        let repeat = r.repeat_stop_at.is_some_and(|t| now >= t);
-        if self.state != State::Ready || !(r.dirty || repeat) {
+    /// Make the motors do `level`: left trigger, right trigger, strong, weak. Call this
+    /// again and again; it sends something only when that is needed. `until` is when the
+    /// level will change next.
+    pub fn drive_motors(&mut self, level: [u8; 4], until: u64, now: u64) {
+        if !self.is_ready() || now < self.motors_due(level) {
             return;
         }
-        if now < r.last_sent + RUMBLE_INTERVAL && r.last_sent != 0 {
-            return;
-        }
-        let stop = r.level == [0; 4];
-        // Say "stop" twice: a lost one would leave the motors running.
-        r.repeat_stop_at = (stop && r.dirty).then_some(now + RUMBLE_STOP_REPEAT);
-        r.dirty = false;
-        r.last_sent = now;
-        let (l, t) = (r.level, r.timing);
-        self.simple(CMD_RUMBLE, 0, &[0, 0x0f, l[0], l[1], l[2], l[3], t[0], t[1], t[2]]);
+        let changed = self.motors.as_ref().is_none_or(|m| m.level != level);
+        let again = if level != [0; 4] {
+            Some(now + RUMBLE_RENEW)
+        } else {
+            // A lost "stop" would leave them running until the last command expires.
+            changed.then_some(now + RUMBLE_STOP_REPEAT)
+        };
+        self.motors = Some(Motors { level, at: now, again });
+        let duration = until.saturating_sub(now).div_ceil(RUMBLE_UNIT).clamp(1, 255) as u8;
+        let [lt, rt, strong, weak] = level;
+        self.simple(CMD_RUMBLE, 0, &[0, 0x0f, lt, rt, strong, weak, duration, 0, 0]);
     }
 
-    /// The controller asked to switch to encryption, so it knows the handshake is complete.
-    pub fn encryption_on(&mut self) {
-        self.complete_again = None;
+    /// When `drive_motors` has something to send if the motors should do `level`.
+    pub fn motors_due(&self, level: [u8; 4]) -> u64 {
+        match &self.motors {
+            None => 0,
+            Some(m) if m.level != level => m.at + RUMBLE_INTERVAL,
+            Some(m) => m.again.unwrap_or(u64::MAX),
+        }
     }
 
     pub fn power_off(&mut self) {
         self.simple(CMD_POWER, OPT_INTERNAL, &[POWER_OFF]);
     }
 
-    // ---- time ------------------------------------------------------------------------
-
-    pub fn rumble_due(&self) -> Option<u64> {
-        self.rumble.dirty.then_some(self.rumble.last_sent + RUMBLE_INTERVAL)
+    /// Something suggests that the controller is gone: ask it right away.
+    pub fn suspect(&mut self, now: u64) {
+        self.life.next_ping = now;
     }
 
-    pub fn tick(&mut self, now: u64) {
-        self.flush_rumble(now);
+    // ---- time ------------------------------------------------------------------------
 
-        if let State::Identifying { asked, attempts } = self.state
-            && now >= asked + IDENTIFY_RETRY
-        {
-            if attempts < IDENTIFY_ATTEMPTS {
-                self.log(Level::Debug, format!("asking for identity (attempt {})", attempts + 1));
-                self.incoming = None;
-                self.ask_identity(attempts, now);
-            } else if self.vendor == 0x045e {
-                // It is there and it is Microsoft's: the details are not essential.
-                self.log(Level::Warn, "controller did not describe itself, assuming a gamepad");
-                self.make_ready(now);
-            } else {
-                self.state = State::Dead;
-                self.events.push(Event::Unresponsive);
-            }
-        }
-
+    /// `suspected`: whether we need to know if the controller is still there.
+    pub fn tick(&mut self, suspected: bool, now: u64) {
         if self.incoming.as_ref().is_some_and(|i| i.complete_at.is_some_and(|t| now >= t)) {
             self.finish_incoming(now);
         }
+        match &mut self.phase {
+            &mut Phase::Greeting { asked, attempts } => self.tick_greeting(asked, attempts, now),
+            Phase::Handshake(_) => self.tick_handshake(now),
+            Phase::Confirming { again, left } if *left > 0 && now >= *again => {
+                *again = now + SEC;
+                *left -= 1;
+                self.simple(CMD_AUTH, OPT_INTERNAL, &[1, 0]);
+            }
+            _ => {}
+        }
+        self.check_life(suspected, now);
+    }
 
-        if let Some(o) = &mut self.outgoing
-            && now >= o.last_activity + if o.data.len() <= MAX_PAYLOAD { SHORT_RETRY } else { CHUNK_RETRY }
-        {
-            o.last_activity = now;
-            o.attempts += 1;
-            let (attempts, acked) = (o.attempts, o.acked);
-            if attempts > CHUNK_ATTEMPTS {
-                self.log(Level::Warn, "gave up sending a message");
-                self.outgoing = None;
-                self.start_next_message(now);
+    fn tick_greeting(&mut self, asked: u64, attempts: u32, now: u64) {
+        if now < asked + IDENTIFY_RETRY {
+            return;
+        }
+        if attempts < IDENTIFY_ATTEMPTS {
+            self.log(Level::Debug, format!("asking for identity (attempt {})", attempts + 1));
+            self.incoming = None;
+            self.ask_identity(attempts, now);
+        } else if self.vendor == 0x045e {
+            // It is there and it is Microsoft's: the details are not essential.
+            self.log(Level::Warn, "controller did not describe itself, assuming a gamepad");
+            self.make_ready(now);
+        } else {
+            self.events.push(Event::Unresponsive);
+        }
+    }
+
+    fn tick_handshake(&mut self, now: u64) {
+        let Phase::Handshake(h) = &mut self.phase else {
+            return;
+        };
+        let attempt = h.attempt;
+        // Back off: 3, 6, 6... seconds.
+        if now >= h.progress + (AUTH_STALL * u64::from(attempt)).min(AUTH_STALL_MAX) {
+            if attempt < AUTH_ATTEMPTS {
+                self.log(Level::Warn, format!("handshake stalled, restarting (attempt {})", attempt + 1));
+                self.incoming = None;
+                self.start_auth(attempt + 1, now);
             } else {
-                self.log(Level::Debug, format!("resending from {acked} (attempt {attempts})"));
-                self.send_chunks();
+                self.log(Level::Error, "handshake keeps failing, continuing without encryption");
+                self.phase = Phase::Plain;
             }
+            return;
         }
-
-        if let Some((h, t, left)) = self.end_marker
-            && now >= t
-        {
-            self.put(h, &[]);
-            self.end_marker = (left > 1).then_some((h, now + CHUNK_RETRY, left - 1));
+        let mut gave_up = false;
+        let packets = match &mut h.sending {
+            Sending::Message(o)
+                if now >= o.last_activity + if o.data.len() <= MAX_PAYLOAD { SHORT_RETRY } else { CHUNK_RETRY } =>
+            {
+                o.last_activity = now;
+                o.attempts += 1;
+                gave_up = o.attempts > CHUNK_ATTEMPTS;
+                if gave_up { Vec::new() } else { o.packets() }
+            }
+            Sending::EndMarker { header, again, left } if *left > 0 && now >= *again => {
+                *again = now + CHUNK_RETRY;
+                *left -= 1;
+                vec![(*header, Vec::new())]
+            }
+            _ => return,
+        };
+        if gave_up {
+            h.sending = Sending::Nothing;
+            self.log(Level::Warn, "gave up sending a message");
+        } else {
+            self.log(Level::Debug, "resending part of the handshake");
+            self.put_all(packets);
         }
+    }
 
-        if let Some((t, left)) = self.complete_again
-            && now >= t
-        {
-            self.simple(CMD_AUTH, OPT_INTERNAL, &[1, 0]);
-            self.complete_again = (left > 1).then_some((now + SEC, left - 1));
-        }
-
-        if let Some(t) = self.auth_activity {
-            // Back off: 3, 6, 6... seconds.
-            if now >= t + (AUTH_STALL * u64::from(self.auth_attempts.max(1))).min(AUTH_STALL_MAX) {
-                if self.auth_attempts < AUTH_ATTEMPTS {
-                    self.log(Level::Warn, format!("handshake stalled, restarting (attempt {})", self.auth_attempts + 1));
-                    self.outgoing = None;
-                    self.queue.clear();
-                    self.incoming = None;
-                    self.start_auth(now);
-                } else {
-                    self.log(Level::Error, "handshake keeps failing, continuing without encryption");
-                    self.auth_activity = None;
+    fn check_life(&mut self, suspected: bool, now: u64) {
+        let quiet = now.saturating_sub(self.life.heard);
+        let settled = match self.phase {
+            Phase::Greeting { .. } => return,
+            Phase::Handshake(_) => {
+                if quiet >= HANDSHAKE_SILENCE {
+                    self.events.push(Event::Silent);
                 }
+                false
             }
+            Phase::Confirming { left, .. } => left == 0,
+            Phase::Encrypted | Phase::Plain => true,
+        };
+        let l = &self.life;
+        if l.answers && l.unanswered >= PINGS && quiet >= QUIET {
+            self.events.push(Event::Silent);
+        }
+        // Find out early whether it answers at all, so that later silence can be judged.
+        let learning = !l.answers && l.pings < PINGS;
+        let wondering = quiet >= QUIET && (l.answers || l.unanswered < PINGS);
+        if now >= l.next_ping && (suspected || settled && (learning || wondering)) {
+            self.life.next_ping = now + PING_INTERVAL;
+            self.life.unanswered += 1;
+            self.life.pings += 1;
+            // Setting the light to what it already is changes nothing, but must be acknowledged.
+            self.simple(CMD_LED, OPT_INTERNAL | OPT_ACK, &[0, 0x01, self.led]);
         }
     }
 }

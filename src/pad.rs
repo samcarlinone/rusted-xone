@@ -126,6 +126,47 @@ pub fn parse_output(r: &[u8]) -> Option<Output> {
     }
 }
 
+/// The rumble a game wants, as a function of time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rumble {
+    /// Left trigger, right trigger, strong, weak: 0-100.
+    level: [u8; 4],
+    start: u64,
+    /// Length of one run and of the pause after it.
+    on: u64,
+    off: u64,
+    end: u64,
+}
+
+impl Rumble {
+    pub fn request(&mut self, o: &Output, now: u64) {
+        let Output::Rumble { motors, level, timing: [duration, delay, repeat] } = *o;
+        // Motors that are not mentioned go on, unless their time is up.
+        let mut new = if now < self.end { self.level } else { [0; 4] };
+        for (i, bit) in [3, 2, 1, 0].into_iter().enumerate() {
+            if motors & 1 << bit != 0 {
+                new[i] = level[i].min(100);
+            }
+        }
+        // Times are in units of 10 ms.
+        let (on, off) = (u64::from(duration) * 10_000, u64::from(delay) * 10_000);
+        *self = Self { level: new, start: now, on, off, end: now + (on + off) * (u64::from(repeat) + 1) };
+    }
+
+    /// What the motors should do now, and when that changes.
+    pub fn at(&self, now: u64) -> ([u8; 4], u64) {
+        if now >= self.end || self.level == [0; 4] {
+            return ([0; 4], u64::MAX);
+        }
+        if self.off == 0 {
+            return (self.level, self.end);
+        }
+        let cycle = self.on + self.off;
+        let position = now.saturating_sub(self.start) % cycle;
+        if position < self.on { (self.level, now + self.on - position) } else { ([0; 4], now + cycle - position) }
+    }
+}
+
 /// One virtual gamepad. Dropping it unplugs it.
 pub trait VirtualPad {
     fn send(&mut self, report: &[u8]) -> std::io::Result<()>;

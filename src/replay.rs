@@ -90,7 +90,7 @@ pub fn replay(text: &str) -> Vec<String> {
         if kind == "I"
             && let Some(m) = rest.split_once("dongle address ").and_then(|(_, a)| mac(a.trim()))
         {
-            pads.dongle_failed(now);
+            pads.dongle_failed();
             session = Some(new_session(m, now));
             continue;
         }
@@ -115,7 +115,7 @@ pub fn replay(text: &str) -> Vec<String> {
         out.extend(rec.take_captured().into_iter().map(|m| format!("{stamp} {m}")));
         if let Err(e) = result {
             out.push(format!("{stamp} E session ended: {e}"));
-            pads.dongle_failed(now);
+            pads.dongle_failed();
             session = None;
         }
     }

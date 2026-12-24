@@ -1,6 +1,6 @@
 [package]
 name = "rusted-xone"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
 description = "Userspace driver for official Xbox One controllers on the Xbox Wireless Adapter, built for SteamOS"
