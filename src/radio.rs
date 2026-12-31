@@ -3,9 +3,12 @@
 //! Register values, command numbers and ordering come from the xow, xone and mt76 projects.
 //! Where the order looks arbitrary, it is what is known to work on hardware.
 
-use crate::recorder::{Dir, Level, Recorder, hex};
+use crate::bytes::ReadLe;
+use crate::ids::{Key, Mac, Slot};
+use crate::recorder::{Dir, Logger, Recorder, hex};
 use crate::usb::{Error, Result, Usb};
-use crate::wlan::{self, Mac};
+use crate::wlan;
+use std::fmt::Display;
 use std::time::Duration;
 
 fn ms(n: u64) -> Duration {
@@ -46,17 +49,17 @@ const WLAN_MEM: u32 = 0x41_0000;
 const MAC_ADDR: u32 = 0x1008;
 const MAC_BSSID: u32 = 0x1010;
 const BEACON_MEM: u32 = 0xc000;
-fn wcid_addr(w: u8) -> u32 {
-    0x1800 + u32::from(w) * 8
+fn slot_addr(slot: Slot) -> u32 {
+    0x1800 + u32::from(slot.wcid()) * 8
 }
-fn wcid_key(w: u8) -> u32 {
-    0x8000 + u32::from(w) * 32
+fn slot_key(slot: Slot) -> u32 {
+    0x8000 + u32::from(slot.wcid()) * 32
 }
-fn wcid_iv(w: u8) -> u32 {
-    0xa000 + u32::from(w) * 8
+fn slot_iv(slot: Slot) -> u32 {
+    0xa000 + u32::from(slot.wcid()) * 8
 }
-fn wcid_attr(w: u8) -> u32 {
-    0xa800 + u32::from(w) * 4
+fn slot_attr(slot: Slot) -> u32 {
+    0xa800 + u32::from(slot.wcid()) * 4
 }
 
 // Commands to the chip's processor.
@@ -214,28 +217,23 @@ pub struct Radio<U: Usb> {
     channels: [Channel; 12],
     current: usize,
     rec: Recorder,
+    log: Logger,
 }
 
 impl<U: Usb> Radio<U> {
     pub fn new(usb: U, rec: Recorder) -> Self {
         Self {
             usb,
-            mac: [0; 6],
+            mac: Mac([0; 6]),
             channels: CHANNELS,
             current: 0,
+            log: rec.logger("radio"),
             rec,
         }
     }
 
     pub fn channel(&self) -> u8 {
         self.channels[self.current].number
-    }
-
-    fn info(&self, msg: impl AsRef<str>) {
-        self.rec.log(Level::Info, "radio", msg);
-    }
-    fn debug(&self, msg: impl AsRef<str>) {
-        self.rec.log(Level::Debug, "radio", msg);
     }
 
     // ---- registers -------------------------------------------------------------------
@@ -250,10 +248,8 @@ impl<U: Usb> Radio<U> {
             .usb
             .control_in(req, (addr >> 16) as u16, addr as u16, 4)?;
         let v = d
-            .get(..4)
-            .and_then(|b| b.try_into().ok())
-            .map(u32::from_le_bytes);
-        let v = v.ok_or_else(|| Error::Usb("short register read".into()))?;
+            .u32_at(0)
+            .ok_or_else(|| Error::Usb("short register read".into()))?;
         self.rec.trace(&format!(
             "reg {addr:04x}{} -> {v:08x}",
             if reg & CFG != 0 { "c" } else { "" }
@@ -310,15 +306,21 @@ impl<U: Usb> Radio<U> {
 
     // ---- commands --------------------------------------------------------------------
 
-    fn command_noted(&mut self, cmd: u32, body: &[u8], note: &str, noisy: bool) -> Result<()> {
+    fn command_noted(
+        &mut self,
+        cmd: u32,
+        body: &[u8],
+        note: impl Display,
+        noisy: bool,
+    ) -> Result<()> {
         // Type "command", port "chip processor".
         let msg = wlan::frame_message(1 << 30 | 2 << 27 | cmd << 20, body);
         self.rec.packet(Dir::Out, 'b', &msg, note, noisy);
-        self.usb.bulk_out(&msg)
+        self.usb.bulk_out(msg)
     }
 
     fn command(&mut self, cmd: u32, body: &[u8]) -> Result<()> {
-        self.command_noted(cmd, body, &format!("cmd {cmd}"), false)
+        self.command_noted(cmd, body, format_args!("cmd {cmd}"), false)
     }
 
     fn command_words(&mut self, cmd: u32, words: &[u32]) -> Result<()> {
@@ -335,7 +337,12 @@ impl<U: Usb> Radio<U> {
     fn burst(&mut self, addr: u32, data: &[u8]) -> Result<()> {
         let mut body = (addr + WLAN_MEM).to_le_bytes().to_vec();
         body.extend(data);
-        self.command_noted(CMD_BURST_WRITE, &body, &format!("write {addr:04x}"), false)
+        self.command_noted(
+            CMD_BURST_WRITE,
+            &body,
+            format_args!("write {addr:04x}"),
+            false,
+        )
     }
 
     pub fn set_led(&mut self, led: Led) -> Result<()> {
@@ -348,21 +355,21 @@ impl<U: Usb> Radio<U> {
     /// may re-enumerate, and the next attempt finds the firmware running.
     pub fn boot(&mut self, image: &[u8], how: Boot) -> Result<()> {
         let state = self.read(FW_STATE)?;
-        self.debug(format!("firmware state {state:08x}, boot mode {how:?}"));
+        self.log.debug(format_args!(
+            "firmware state {state:08x}, boot mode {how:?}"
+        ));
         if how == Boot::Normal && state != 0 {
             // After an upload was cut short this register holds an upload address, and there
             // is nothing to restart. The restart then fails and we fall through.
             match self.restart_firmware() {
                 Ok(()) => {
-                    self.info("restarted running firmware");
+                    self.log.info("restarted running firmware");
                     return Ok(());
                 }
                 Err(Error::Gone) => return Err(Error::Gone),
-                Err(e) => self.rec.log(
-                    Level::Warn,
-                    "radio",
-                    format!("firmware restart failed ({e}), uploading again"),
-                ),
+                Err(e) => self.log.warn(format_args!(
+                    "firmware restart failed ({e}), uploading again"
+                )),
             }
         }
         if state != 0 {
@@ -373,7 +380,7 @@ impl<U: Usb> Radio<U> {
                 if e == Error::Gone {
                     return Err(e);
                 }
-                self.debug(format!("{e}, uploading anyway"));
+                self.log.debug(format_args!("{e}, uploading anyway"));
             }
         }
         self.upload(image)
@@ -394,7 +401,8 @@ impl<U: Usb> Radio<U> {
 
     fn upload(&mut self, image: &[u8]) -> Result<()> {
         let (ilm, dlm) = split_firmware(image)?;
-        self.info(format!("uploading firmware ({} bytes)", image.len()));
+        self.log
+            .info(format_args!("uploading firmware ({} bytes)", image.len()));
         self.write(0x9018 | CFG, 0x00c0_0000)?;
         self.write(0x0800, 0x01)?;
         self.write(0x09a0, 0x0040_0230)?;
@@ -410,7 +418,7 @@ impl<U: Usb> Radio<U> {
         // Give the dongle time to drop off the bus, if it is going to.
         self.usb.sleep(ms(500));
         self.poll(FW_STATE, "firmware start", |v| v & 1 != 0)?;
-        self.info("firmware running");
+        self.log.info("firmware running");
         Ok(())
     }
 
@@ -422,7 +430,7 @@ impl<U: Usb> Radio<U> {
             let msg = wlan::frame_message(1 << 30 | 2 << 27, chunk);
             self.rec
                 .trace(&format!("firmware chunk {i} at {base:06x}, {len} bytes"));
-            self.usb.bulk_out(&msg)?;
+            self.usb.bulk_out(msg)?;
             self.usb.flush()?;
             self.poll(FW_DMA_LEN, "firmware upload", |v| {
                 v == 0xc000_0000 | len << 16
@@ -436,7 +444,8 @@ impl<U: Usb> Radio<U> {
     /// Configure the radio. `preferred` is the channel controllers last connected on.
     pub fn init(&mut self, preferred: Option<u8>) -> Result<()> {
         let id = self.efuse(0, 4)?;
-        self.debug(format!("chip id {:02x}{:02x}", id[1], id[2]));
+        self.log
+            .debug(format_args!("chip id {:02x}{:02x}", id[1], id[2]));
         self.command_words(CMD_SELECT, &[1, 1])?;
         self.command_words(CMD_POWER, &[RADIO_ON])?;
         self.command(CMD_LOAD_CR, &[2, 0, 0, 0])?;
@@ -481,16 +490,18 @@ impl<U: Usb> Radio<U> {
 
     fn init_mac(&mut self) -> Result<()> {
         let e = self.efuse(4, 6)?;
-        self.mac.copy_from_slice(&e[..6]);
+        let mut mac = [0; 6];
+        mac.copy_from_slice(&e[..6]);
         // Controllers only talk to hosts in this address range.
-        if self.mac[0] != 0x62 {
-            self.mac[..3].copy_from_slice(&[0x62, 0x45, 0xbd]);
+        if mac[0] != 0x62 {
+            mac[..3].copy_from_slice(&[0x62, 0x45, 0xbd]);
         }
-        let mac = self.mac;
-        self.info(format!("dongle address {}", wlan::mac_string(&mac)));
-        self.burst(MAC_ADDR, &mac)?;
-        self.burst(MAC_BSSID, &mac)?;
-        self.microsoft(MS_SET_MAC, &mac)
+        let mac = Mac(mac);
+        self.mac = mac;
+        self.log.info(format_args!("dongle address {}", mac));
+        self.burst(MAC_ADDR, &*mac)?;
+        self.burst(MAC_BSSID, &*mac)?;
+        self.microsoft(MS_SET_MAC, &*mac)
     }
 
     fn calibrate(&mut self) -> Result<()> {
@@ -536,14 +547,16 @@ impl<U: Usb> Radio<U> {
             if power > best.1 {
                 best = (i, power);
             }
-            self.debug(format!("channel {} power {power}", c.number));
+            self.log
+                .debug(format_args!("channel {} power {power}", c.number));
         }
         self.write(RX_FILTER, FILTER_NORMAL)?;
 
         self.current = preferred
             .and_then(|p| self.channels.iter().position(|c| c.number == p))
             .unwrap_or(best.0);
-        self.info(format!("using channel {}", self.channel()));
+        self.log
+            .info(format_args!("using channel {}", self.channel()));
 
         let mut c = self.channels[self.current];
         c.scan = true;
@@ -575,21 +588,22 @@ impl<U: Usb> Radio<U> {
         m[16] = c.width;
         m[17] = c.power;
         m[18] = c.scan.into();
-        self.command_noted(CMD_CHANNEL, &m, &format!("channel {}", c.number), false)
+        self.command_noted(CMD_CHANNEL, &m, format_args!("channel {}", c.number), false)
     }
 
     /// Move to the next channel, for controllers that cannot hear us on this one.
     pub fn next_channel(&mut self) -> Result<()> {
         self.current = (self.current + 1) % self.channels.len();
         self.switch_channel(self.channels[self.current])?;
-        self.debug(format!("moved to channel {}", self.channel()));
+        self.log
+            .debug(format_args!("moved to channel {}", self.channel()));
         Ok(())
     }
 
     /// Set what we advertise (`pairing`) and whether to receive frames not addressed to us.
     pub fn set_beacon(&mut self, pairing: bool, wide: bool) -> Result<()> {
         self.write(RX_FILTER, if wide { FILTER_WIDE } else { FILTER_NORMAL })?;
-        let beacon = wlan::beacon(&self.mac, self.channel(), pairing);
+        let beacon = wlan::beacon(self.mac, self.channel(), pairing);
         self.burst(BEACON_MEM, &beacon)?;
         self.write(BEACON_TIME, BEACON_ON)
     }
@@ -601,7 +615,7 @@ impl<U: Usb> Radio<U> {
         if self.read(RX_FILTER)? != if wide { FILTER_WIDE } else { FILTER_NORMAL } {
             return Ok(false);
         }
-        let beacon = wlan::beacon(&self.mac, self.channel(), pairing);
+        let beacon = wlan::beacon(self.mac, self.channel(), pairing);
         for at in [64, 68] {
             if self.read(BEACON_MEM + at)?.to_le_bytes() != beacon[at as usize..][..4] {
                 return Ok(false);
@@ -651,85 +665,85 @@ impl<U: Usb> Radio<U> {
     // ---- controllers -----------------------------------------------------------------
 
     /// Send a management frame outside any controller's slot.
-    fn send_wlan(&mut self, frame: &[u8], note: &str) -> Result<()> {
+    fn send_wlan(&mut self, frame: &[u8], note: impl Display) -> Result<()> {
         let mut body = wlan::txwi(0xff, frame.len()).to_vec();
         body.extend(frame);
         // WLAN port, EDCA queue, wireless info valid, raw 802.11.
         let msg = wlan::frame_message(2 << 25 | 1 << 24 | 1 << 19, &body);
         self.rec.packet(Dir::Out, 'b', &msg, note, false);
-        self.usb.bulk_out(&msg)
+        self.usb.bulk_out(msg)
     }
 
-    pub fn accept_pairing(&mut self, addr: &Mac) -> Result<()> {
-        let mut f = wlan::mgmt_header(wlan::SUBTYPE_RESERVED, addr, &self.mac);
+    pub fn accept_pairing(&mut self, addr: Mac) -> Result<()> {
+        let mut f = wlan::mgmt_header(wlan::SUBTYPE_RESERVED, addr, self.mac);
         f.extend([
             0x70, 0x02, 0x00, 0x45, 0x55, 0x01, 0x0f, 0x8f, 0xff, 0x87, 0x1f,
         ]);
         self.send_wlan(&f, "pairing accepted")
     }
 
-    pub fn add_client(&mut self, wcid: u8, addr: &Mac) -> Result<()> {
-        self.burst(wcid_addr(wcid), addr)?;
-        self.microsoft(MS_ADD_CLIENT, &[wcid - 1, 0, 0, 0, 0x40, 0x1f, 0, 0])?;
+    pub fn add_client(&mut self, slot: Slot, addr: Mac) -> Result<()> {
+        self.burst(slot_addr(slot), &*addr)?;
+        self.microsoft(MS_ADD_CLIENT, &[slot.index(), 0, 0, 0, 0x40, 0x1f, 0, 0])?;
         self.confirm_association(addr)
     }
 
-    pub fn confirm_association(&mut self, addr: &Mac) -> Result<()> {
-        let mut f = wlan::mgmt_header(wlan::SUBTYPE_ASSOC_RESP, addr, &self.mac);
+    pub fn confirm_association(&mut self, addr: Mac) -> Result<()> {
+        let mut f = wlan::mgmt_header(wlan::SUBTYPE_ASSOC_RESP, addr, self.mac);
         // Status and association id as sent by Microsoft's driver.
         f.extend([0, 0, 0x10, 0x01, 0x00, 0x0f]);
         f.extend([0; 8]);
         self.send_wlan(&f, "association response")
     }
 
-    pub fn remove_client(&mut self, wcid: u8) -> Result<()> {
-        self.microsoft(MS_REMOVE_CLIENT, &[wcid - 1, 0, 0, 0])?;
-        self.burst(wcid_addr(wcid), &[0; 6])?;
-        self.clear_key(wcid)
+    pub fn remove_client(&mut self, slot: Slot) -> Result<()> {
+        self.microsoft(MS_REMOVE_CLIENT, &[slot.index(), 0, 0, 0])?;
+        self.burst(slot_addr(slot), &[0; 6])?;
+        self.clear_key(slot)
     }
 
-    pub fn clear_key(&mut self, wcid: u8) -> Result<()> {
-        self.burst(wcid_iv(wcid), &[0; 8])?;
-        self.burst(wcid_attr(wcid), &[0; 4])?;
-        self.burst(wcid_key(wcid), &[0; 16])
+    pub fn clear_key(&mut self, slot: Slot) -> Result<()> {
+        self.burst(slot_iv(slot), &[0; 8])?;
+        self.burst(slot_attr(slot), &[0; 4])?;
+        self.burst(slot_key(slot), &[0; 16])
     }
 
-    pub fn set_key(&mut self, wcid: u8, key: &[u8; 16]) -> Result<()> {
+    pub fn set_key(&mut self, slot: Slot, key: &Key) -> Result<()> {
         // Never record the key itself.
-        let mut body = (wcid_key(wcid) + WLAN_MEM).to_le_bytes().to_vec();
-        body.extend(key);
+        let mut body = (slot_key(slot) + WLAN_MEM).to_le_bytes().to_vec();
+        body.extend(key.0);
         let msg = wlan::frame_message(1 << 30 | 2 << 27 | CMD_BURST_WRITE << 20, &body);
         self.rec.trace(&format!(
-            "session key for slot {wcid} written (value not recorded)"
+            "session key for {slot} written (value not recorded)"
         ));
-        self.usb.bulk_out(&msg)?;
-        self.burst(wcid_iv(wcid), &[1, 0, 0, 0x20, 0, 0, 0, 0])?;
+        self.usb.bulk_out(msg)?;
+        self.burst(slot_iv(slot), &[1, 0, 0, 0x20, 0, 0, 0, 0])?;
         // AES-CCMP, pairwise.
-        self.burst(wcid_attr(wcid), &[0x09, 0, 0, 0])
+        self.burst(slot_attr(slot), &[0x09, 0, 0, 0])
     }
 
     /// Tell a controller that encryption is on.
-    pub fn confirm_encryption(&mut self, wcid: u8, addr: &Mac) -> Result<()> {
-        let mut f = wlan::mgmt_header(wlan::SUBTYPE_RESERVED, addr, &self.mac);
+    pub fn confirm_encryption(&mut self, slot: Slot, addr: Mac) -> Result<()> {
+        let mut f = wlan::mgmt_header(wlan::SUBTYPE_RESERVED, addr, self.mac);
         f.extend([0x70, 0x10, 0, 0]);
-        let mut body = vec![0, 0, 0, wcid - 1, 0, 0, 0, 0];
-        body.extend(wlan::txwi(wcid - 1, f.len()));
+        let mut body = vec![0, 0, 0, slot.index(), 0, 0, 0, 0];
+        body.extend(wlan::txwi(slot.index(), f.len()));
         body.extend(f);
         self.command_noted(CMD_PACKET, &body, "encryption confirmed", false)
     }
 
     pub fn send_data(
         &mut self,
-        wcid: u8,
-        addr: &Mac,
+        slot: Slot,
+        addr: Mac,
         encrypted: bool,
         gip: &[u8],
-        note: &str,
+        note: impl Display,
         noisy: bool,
     ) -> Result<()> {
-        let mut body = vec![0, 0, 0, wcid - 1, 0, 0, 0, 0];
-        let hdr = wlan::qos_header(addr, &self.mac, encrypted);
-        body.extend(wlan::txwi(wcid - 1, hdr.len() + gip.len()));
+        let mut body = vec![0, 0, 0, slot.index(), 0, 0, 0, 0];
+        let hdr = wlan::qos_header(addr, self.mac, encrypted);
+        body.extend(wlan::txwi(slot.index(), hdr.len() + gip.len()));
         body.extend(hdr);
         // The chip wants the payload aligned to four bytes.
         body.extend([0, 0]);
@@ -740,13 +754,7 @@ impl<U: Usb> Radio<U> {
 
 /// Validate a firmware image and split it into its two parts.
 pub fn split_firmware(image: &[u8]) -> Result<(&[u8], &[u8])> {
-    let word = |i: usize| {
-        image
-            .get(i..i + 4)
-            .and_then(|b| b.try_into().ok())
-            .map(u32::from_le_bytes)
-    };
-    let (Some(ilm), Some(dlm)) = (word(0), word(4)) else {
+    let (Some(ilm), Some(dlm)) = (image.u32_at(0), image.u32_at(4)) else {
         return Err(Error::Firmware("file too short".into()));
     };
     if image.len() as u64 != FW_HEADER as u64 + u64::from(ilm) + u64::from(dlm)

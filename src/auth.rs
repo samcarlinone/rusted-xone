@@ -3,6 +3,7 @@
 //! It resembles TLS 1.2. Older controllers use RSA (v1), newer ones ECDH on P-256 (v2). We
 //! start with v1 and switch when the controller answers with v2.
 
+use crate::ids::Key;
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use hmac::{Hmac, KeyInit, Mac};
@@ -34,7 +35,7 @@ const KEY_LABEL: &str = "EXPORTER DAWN data channel session key for controller";
 pub enum Step {
     Wait,
     Send(Vec<u8>),
-    Done([u8; 16]),
+    Done(Key),
     Failed(String),
 }
 
@@ -78,26 +79,19 @@ fn random32() -> Result<[u8; 32], String> {
     Ok(b)
 }
 
-impl Default for Auth {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Auth {
-    pub fn new() -> Self {
-        Self {
+    /// Begin a handshake with a message to send.
+    pub fn start() -> (Self, Step) {
+        let mut auth = Self {
             transcript: Sha256::new(),
             last_sent: 0,
             expecting: Expect::Nothing,
             random_host: [0; 32],
             random_client: [0; 32],
             master: [0; 48],
-        }
-    }
-
-    pub fn start(&mut self) -> Step {
-        self.hello(HOST_HELLO)
+        };
+        let step = auth.hello(HOST_HELLO);
+        (auth, step)
     }
 
     fn hello(&mut self, command: u8) -> Step {
@@ -239,7 +233,7 @@ impl Auth {
                 }
                 let mut key = [0; 16];
                 prf(&self.master, KEY_LABEL, &self.randoms(), &mut key);
-                Ok(Step::Done(key))
+                Ok(Step::Done(Key(key)))
             }
             c => Err(format!("unexpected message {c:#04x}")),
         }

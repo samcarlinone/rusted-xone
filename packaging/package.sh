@@ -3,6 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 target=x86_64-unknown-linux-musl
+cargo fmt --check
+cargo clippy --locked --all-targets --features sim -- -D warnings
 cargo build --release --locked --target $target
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 name=rusted-xone-$version

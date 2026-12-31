@@ -3,7 +3,11 @@
 //! This identity was chosen because SDL drives all four motors on it and the kernel's own
 //! driver provides rumble and battery level.
 
-use crate::wlan::Mac;
+use crate::ids::Mac;
+use crate::time::MSEC;
+
+/// How strongly the motors run, 0-100: left trigger, right trigger, strong, weak.
+pub type Levels = [u8; 4];
 
 pub const VENDOR: u32 = 0x045e;
 /// Xbox One controller (model 1708) over Bluetooth LE.
@@ -136,7 +140,7 @@ pub fn battery_report(status: u8) -> [u8; 3] {
 pub enum Output {
     Rumble {
         motors: u8,
-        level: [u8; 4],
+        level: Levels,
         timing: [u8; 3],
     },
 }
@@ -166,8 +170,7 @@ pub fn parse_output(r: &[u8]) -> Option<Output> {
 /// The rumble a game wants, as a function of time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rumble {
-    /// Left trigger, right trigger, strong, weak: 0-100.
-    level: [u8; 4],
+    level: Levels,
     start: u64,
     /// Length of one run and of the pause after it.
     on: u64,
@@ -190,7 +193,10 @@ impl Rumble {
             }
         }
         // Times are in units of 10 ms.
-        let (on, off) = (u64::from(duration) * 10_000, u64::from(delay) * 10_000);
+        let (on, off) = (
+            u64::from(duration) * 10 * MSEC,
+            u64::from(delay) * 10 * MSEC,
+        );
         *self = Self {
             level: new,
             start: now,
@@ -201,7 +207,7 @@ impl Rumble {
     }
 
     /// What the motors should do now, and when that changes.
-    pub fn at(&self, now: u64) -> ([u8; 4], u64) {
+    pub fn at(&self, now: u64) -> (Levels, u64) {
         if now >= self.end || self.level == [0; 4] {
             return ([0; 4], u64::MAX);
         }
@@ -226,5 +232,5 @@ pub trait VirtualPad {
 
 /// Creates virtual gamepads. Outputs must be delivered tagged with `mac`.
 pub trait PadFactory {
-    fn create(&mut self, mac: &Mac) -> std::io::Result<Box<dyn VirtualPad>>;
+    fn create(&mut self, mac: Mac) -> std::io::Result<Box<dyn VirtualPad>>;
 }

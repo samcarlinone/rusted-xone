@@ -1,5 +1,6 @@
 //! `/etc/rusted-xone.conf`: `key = value` lines, `#` comments. Every key is optional.
 
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_PATH: &str = "/etc/rusted-xone.conf";
@@ -48,7 +49,8 @@ impl Config {
             }
             let ok = line
                 .split_once('=')
-                .is_some_and(|(k, v)| c.set(k.trim(), v.trim()));
+                .and_then(|(k, v)| c.set(k.trim(), v.trim()))
+                .is_some();
             if !ok {
                 bad.push(format!("line {}: ignored {line:?}", n + 1));
             }
@@ -56,26 +58,26 @@ impl Config {
         (c, bad)
     }
 
-    fn set(&mut self, key: &str, value: &str) -> bool {
-        fn put<T>(slot: &mut T, v: Option<T>) -> bool {
-            v.map(|v| *slot = v).is_some()
-        }
+    /// `None` if the key is unknown or the value makes no sense for it.
+    fn set(&mut self, key: &str, value: &str) -> Option<()> {
         let flag = || match value {
             "yes" | "true" | "on" | "1" => Some(true),
             "no" | "false" | "off" | "0" => Some(false),
             _ => None,
         };
-        let secs = |max: u64| value.parse::<u64>().ok().filter(|v| *v <= max);
+        let number =
+            |allowed: RangeInclusive<u64>| value.parse().ok().filter(|v| allowed.contains(v));
         match key {
-            "wake" => put(&mut self.wake, flag()),
-            "pair_on_start" => put(&mut self.pair_on_start, flag()),
-            "pairing_seconds" => put(&mut self.pairing_seconds, secs(600).filter(|v| *v > 0)),
-            "grace_seconds" => put(&mut self.grace_seconds, secs(120)),
-            "led_brightness" => put(&mut self.led_brightness, secs(50).map(|v| v as u8)),
-            "firmware_dir" => put(&mut self.firmware_dir, Some(value.into())),
-            "state_file" => put(&mut self.state_file, Some(value.into())),
-            _ => false,
+            "wake" => self.wake = flag()?,
+            "pair_on_start" => self.pair_on_start = flag()?,
+            "pairing_seconds" => self.pairing_seconds = number(1..=600)?,
+            "grace_seconds" => self.grace_seconds = number(0..=120)?,
+            "led_brightness" => self.led_brightness = number(0..=50)? as u8,
+            "firmware_dir" => self.firmware_dir = value.into(),
+            "state_file" => self.state_file = value.into(),
+            _ => return None,
         }
+        Some(())
     }
 
     pub fn load(path: &Path) -> (Self, Vec<String>) {

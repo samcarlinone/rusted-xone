@@ -1,7 +1,7 @@
 //! The text around a debug file: what it is, how to read it, and the system it came from.
 
 use crate::config::{CONFIG_PATH, Config, HOME_DIR};
-use crate::supervisor::PRODUCTS;
+use crate::supervisor::{PRODUCTS, VENDOR, firmware_name};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -33,7 +33,7 @@ WHERE TO LOOK IN THE SOURCE
   no 'ready for controllers'    src/radio.rs (boot, init), src/supervisor.rs (try_start)
   controller never connects     src/session.rs (associate), src/wlan.rs (parse)
   connects, then no input       src/gip.rs, src/pad.rs, src/uhid.rs
-  handshake problems            src/auth.rs, src/gip.rs (chunk, acknowledged)
+  handshake problems            src/auth.rs, src/gip.rs, src/transfer.rs (long messages)
   dropouts                      src/session.rs (suspect, check_health), src/gip.rs (check_life), KERNEL LOG for USB
   'rusted-xone replay FILE' feeds the received packets of this file through the driver.
   Handshakes cannot succeed there, because the random numbers differ.
@@ -92,41 +92,67 @@ fn kernel_log() -> String {
     tail(&lines.join("\n"), 400)
 }
 
+struct UsbDevice {
+    path: PathBuf,
+    vendor: String,
+    product: String,
+}
+
+impl UsbDevice {
+    fn all() -> Vec<Self> {
+        let entries = std::fs::read_dir("/sys/bus/usb/devices")
+            .into_iter()
+            .flatten();
+        let mut all: Vec<_> = entries
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                // Interfaces are listed as well, but have no numbers of their own.
+                let vendor = file(path.join("idVendor"))?;
+                let product = file(path.join("idProduct"))?;
+                Some(Self {
+                    path,
+                    vendor,
+                    product,
+                })
+            })
+            .collect();
+        all.sort_by(|a, b| a.path.cmp(&b.path));
+        all
+    }
+
+    fn is_dongle(&self) -> bool {
+        self.vendor == format!("{VENDOR:04x}")
+            && PRODUCTS.iter().any(|p| self.product == format!("{p:04x}"))
+    }
+
+    fn get(&self, attribute: &str) -> String {
+        file(self.path.join(attribute)).unwrap_or_default()
+    }
+}
+
 fn usb_devices() -> String {
     let mut out = String::new();
-    let Ok(dir) = std::fs::read_dir("/sys/bus/usb/devices") else {
-        return "(cannot list)".into();
-    };
-    let mut paths: Vec<PathBuf> = dir.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for p in paths {
-        let (Some(v), Some(d)) = (file(p.join("idVendor")), file(p.join("idProduct"))) else {
-            continue;
-        };
-        let name = p.file_name().unwrap_or_default().to_string_lossy();
-        let get = |f: &str| file(p.join(f)).unwrap_or_default();
-        let ours = v == "045e" && PRODUCTS.iter().any(|x| format!("{x:04x}") == d);
+    for d in UsbDevice::all() {
+        let name = d.path.file_name().unwrap_or_default().to_string_lossy();
         let _ = write!(
             out,
-            "{name:<10} {v}:{d} {:>5} Mbit/s  {}",
-            get("speed"),
-            get("product")
+            "{name:<10} {}:{} {:>5} Mbit/s  {}",
+            d.vendor,
+            d.product,
+            d.get("speed"),
+            d.get("product")
         );
-        if ours {
+        if d.is_dongle() {
             let _ = write!(
                 out,
                 "  <- dongle, wakeup {}, power {}, revision {}",
-                get("power/wakeup"),
-                get("power/control"),
-                get("bcdDevice")
+                d.get("power/wakeup"),
+                d.get("power/control"),
+                d.get("bcdDevice")
             );
-            let driver = std::fs::read_link(p.join(format!("{name}:1.0/driver")));
-            if let Ok(d) = driver {
-                let _ = write!(
-                    out,
-                    ", kernel driver {}",
-                    d.file_name().unwrap_or_default().to_string_lossy()
-                );
+            if let Ok(driver) = std::fs::read_link(d.path.join(format!("{name}:1.0/driver"))) {
+                let driver = driver.file_name().unwrap_or_default().to_string_lossy();
+                let _ = write!(out, ", kernel driver {driver}");
             }
         }
         out.push('\n');
@@ -137,24 +163,15 @@ fn usb_devices() -> String {
 /// Whether every device between the dongle and the processor may wake the machine.
 fn wakeup_path() -> String {
     let mut out = String::new();
-    for d in std::fs::read_dir("/sys/bus/usb/devices")
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let ours = file(d.path().join("idVendor")).as_deref() == Some("045e")
-            && PRODUCTS
-                .iter()
-                .any(|p| file(d.path().join("idProduct")) == Some(format!("{p:04x}")));
-        if !ours {
-            continue;
-        }
-        let mut path = std::fs::canonicalize(d.path()).unwrap_or_default();
-        while path.starts_with("/sys/devices/") {
-            if let Some(w) = file(path.join("power/wakeup")).filter(|w| !w.is_empty()) {
-                let _ = writeln!(out, "{}: {w}", path.display());
+    for d in UsbDevice::all().iter().filter(|d| d.is_dongle()) {
+        let path = std::fs::canonicalize(&d.path).unwrap_or_default();
+        for device in path
+            .ancestors()
+            .take_while(|p| p.starts_with("/sys/devices/"))
+        {
+            if let Some(w) = file(device.join("power/wakeup")).filter(|w| !w.is_empty()) {
+                let _ = writeln!(out, "{}: {w}", device.display());
             }
-            path.pop();
         }
     }
     let acpi = file("/proc/acpi/wakeup").unwrap_or_default();
@@ -172,7 +189,7 @@ fn wakeup_path() -> String {
 fn firmware(cfg: &Config) -> String {
     let mut out = String::new();
     for p in PRODUCTS {
-        let path = cfg.firmware_dir.join(format!("xone_dongle_{p:04x}.bin"));
+        let path = cfg.firmware_dir.join(firmware_name(p));
         match std::fs::read(&path) {
             Ok(b) => {
                 let sum = crate::recorder::hex(&Sha256::digest(&b));

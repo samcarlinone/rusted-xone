@@ -1,20 +1,21 @@
 //! One working dongle and the controllers connected to it.
 //!
 //! A `Session` starts once the radio is up and ends with the first error it cannot handle.
-//! Virtual gamepads live in `Pads`, outside the session, so that they outlast both short
-//! controller dropouts and dongle restarts.
-
 use crate::config::Config;
-use crate::gip::{self, Event, Link};
-use crate::pad::{Output, PadFactory, PadState, Rumble, VirtualPad};
+use crate::gip::{Event, Link};
+use crate::ids::{Mac, Slot};
+use crate::packet::{Describe, is_noisy};
+use crate::pads::Pads;
 use crate::radio::{Led, Radio};
-use crate::recorder::{Dir, Level, Recorder};
-use crate::usb::{EP_IN_WLAN, Result, Usb};
-use crate::wlan::{self, Mac, Message, mac_string};
-use std::collections::HashMap;
+use crate::recorder::{Dir, Logger, Recorder};
+use crate::time::SEC;
+use crate::usb::{EP_IN_WLAN, Error, Result, Usb};
+use crate::wlan::{self, Message};
+use std::fmt::{self, Write as _};
 
-pub const SEC: u64 = 1_000_000;
 const TICK: u64 = SEC / 20;
+/// The same while no controller is connected. Sleep longer to save the battery.
+const IDLE_TICK: u64 = SEC / 4;
 const HEALTH_INTERVAL: u64 = 5 * SEC;
 /// How long controllers may stay silent after a reported crash.
 const CRASH_WAIT: u64 = SEC;
@@ -23,9 +24,6 @@ const HEALTH_STRIKES: u32 = 3;
 const PAIR_CHANNEL_TIME: u64 = 2 * SEC;
 /// After startup, how long to accept frames the normal filter might drop.
 const WIDE_LISTEN: u64 = 60 * SEC;
-/// Keep gamepads longer when the dongle itself failed: controllers need time to reconnect.
-const DONGLE_GRACE: u64 = 20 * SEC;
-const MAX_CLIENTS: usize = 16;
 /// How long a controller that seems lost may take to prove otherwise.
 const LOST_WAIT: u64 = 10 * SEC;
 /// The same for one that said goodbye itself.
@@ -36,193 +34,6 @@ const SETTLE: u64 = SEC;
 /// Stop checking the chip's setup if it still reads back wrong after being repaired this often.
 const REPAIRS: u32 = 3;
 
-// ---- virtual gamepads ----------------------------------------------------------------
-
-/// What a controller shows and what games want from it. The device follows from this and can be
-/// created again at any time.
-#[derive(Default)]
-struct PadEntry {
-    device: Option<Box<dyn VirtualPad>>,
-    state: PadState,
-    battery: Option<u8>,
-    rumble: Rumble,
-    /// Last time the controller was known to be connected.
-    kept: u64,
-    /// The gamepad is unplugged then, unless the controller is confirmed again before.
-    expires: u64,
-}
-
-pub struct Pads {
-    factory: Box<dyn PadFactory>,
-    entries: HashMap<Mac, PadEntry>,
-    rec: Recorder,
-    grace: u64,
-    retry_create_at: u64,
-}
-
-impl Pads {
-    pub fn new(factory: Box<dyn PadFactory>, grace_seconds: u64, rec: Recorder) -> Self {
-        Self {
-            factory,
-            entries: HashMap::new(),
-            rec,
-            grace: grace_seconds * SEC,
-            retry_create_at: 0,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Confirm that a controller is connected. Must be repeated for as long as it is.
-    fn keep(&mut self, mac: &Mac, now: u64) {
-        let e = self.entries.entry(*mac).or_default();
-        e.kept = now;
-        e.expires = now + self.grace;
-        if e.device.is_some() || now < self.retry_create_at {
-            return;
-        }
-        match self.factory.create(mac) {
-            Ok(device) => {
-                self.rec.log(
-                    Level::Info,
-                    "pad",
-                    format!("created gamepad for {}", mac_string(mac)),
-                );
-                e.device = Some(device);
-                if let Some(b) = e.battery {
-                    self.send(mac, |d| d.set_battery(b));
-                }
-                self.show(mac);
-            }
-            Err(err) => {
-                self.rec.log(
-                    Level::Error,
-                    "pad",
-                    format!("cannot create gamepad: {err} (is the uhid module loaded?)"),
-                );
-                self.retry_create_at = now + SEC;
-            }
-        }
-    }
-
-    fn send(&mut self, mac: &Mac, f: impl FnOnce(&mut dyn VirtualPad) -> std::io::Result<()>) {
-        if let Some(e) = self.entries.get_mut(mac)
-            && let Some(d) = &mut e.device
-            && let Err(err) = f(d.as_mut())
-        {
-            self.rec.log(
-                Level::Warn,
-                "pad",
-                format!("gamepad broke ({err}), will recreate it"),
-            );
-            e.device = None;
-        }
-    }
-
-    fn show(&mut self, mac: &Mac) {
-        if let Some(e) = self.entries.get(mac) {
-            let report = e.state.report();
-            self.send(mac, |d| d.send(&report));
-        }
-    }
-
-    fn update(&mut self, mac: &Mac, change: impl FnOnce(&mut PadState)) {
-        if let Some(e) = self.entries.get_mut(mac) {
-            let before = e.state;
-            change(&mut e.state);
-            if e.state != before {
-                self.show(mac);
-            }
-        }
-    }
-
-    fn battery(&mut self, mac: &Mac, status: u8) {
-        let Some(e) = self.entries.get_mut(mac) else {
-            return;
-        };
-        if e.battery.replace(status) != Some(status) {
-            self.rec.log(
-                Level::Info,
-                "pad",
-                format!(
-                    "{} battery about {}% (status {status:02x})",
-                    mac_string(mac),
-                    crate::pad::battery_percent(status)
-                ),
-            );
-        }
-        // Sent on even if unchanged, because programs that started later missed the last one.
-        self.send(mac, |d| d.set_battery(status));
-    }
-
-    /// Remember what a game wants. Whoever is connected to the controller carries it out.
-    pub fn request(&mut self, mac: &Mac, o: &Output, now: u64) {
-        if let Some(e) = self.entries.get_mut(mac) {
-            e.rumble.request(o, now);
-        }
-    }
-
-    fn rumble(&self, mac: &Mac, now: u64) -> ([u8; 4], u64) {
-        self.entries
-            .get(mac)
-            .map_or(([0; 4], u64::MAX), |e| e.rumble.at(now))
-    }
-
-    /// Let go of all buttons and sticks: we no longer know what they are doing.
-    fn release(&mut self, mac: &Mac) {
-        self.update(mac, |s| *s = PadState::default());
-    }
-
-    /// Unplug the gamepad without waiting for the controller to return.
-    fn remove(&mut self, mac: &Mac) {
-        if let Some(e) = self.entries.get_mut(mac) {
-            e.expires = 0;
-        }
-    }
-
-    /// Controllers need time to reconnect. That time runs from when they were last connected,
-    /// so a dongle that keeps failing does not extend it.
-    pub fn dongle_failed(&mut self) {
-        let grace = if self.grace == 0 {
-            0
-        } else {
-            self.grace.max(DONGLE_GRACE)
-        };
-        for mac in self.entries.keys().copied().collect::<Vec<_>>() {
-            self.release(&mac);
-            if let Some(e) = self.entries.get_mut(&mac)
-                && e.expires != 0
-            {
-                e.expires = e.expires.max(e.kept + grace);
-            }
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub fn tick(&mut self, now: u64) {
-        let rec = &self.rec;
-        self.entries.retain(|mac, e| {
-            let keep = now <= e.expires;
-            if !keep {
-                rec.log(
-                    Level::Info,
-                    "pad",
-                    format!("removed gamepad for {}", mac_string(mac)),
-                );
-            }
-            keep
-        });
-    }
-}
-
 // ---- session -------------------------------------------------------------------------
 
 struct Client {
@@ -230,6 +41,66 @@ struct Client {
     link: Link,
     /// Set when it seems to be gone: when to believe that. Anything it sends proves otherwise.
     lost_at: Option<u64>,
+}
+
+impl Client {
+    fn is_present(&self) -> bool {
+        self.lost_at.is_none()
+    }
+
+    fn status(&self) -> &'static str {
+        match (self.lost_at, self.link.is_encrypted()) {
+            (Some(_), _) => "out of contact",
+            (None, true) => "encrypted",
+            (None, false) => "not encrypted",
+        }
+    }
+}
+
+/// Our copy of the chip's table of controllers.
+struct Clients([Option<Client>; Slot::COUNT]);
+
+impl Clients {
+    fn entry(&mut self, slot: Slot) -> &mut Option<Client> {
+        &mut self.0[usize::from(slot.index())]
+    }
+
+    fn get(&mut self, slot: Slot) -> Option<&mut Client> {
+        self.entry(slot).as_mut()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (Slot, &Client)> {
+        Slot::all()
+            .zip(&self.0)
+            .filter_map(|(slot, c)| Some((slot, c.as_ref()?)))
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (Slot, &mut Client)> {
+        Slot::all()
+            .zip(&mut self.0)
+            .filter_map(|(slot, c)| Some((slot, c.as_mut()?)))
+    }
+
+    fn slot_of(&self, mac: Mac) -> Option<Slot> {
+        self.iter()
+            .find_map(|(slot, c)| (c.mac == mac).then_some(slot))
+    }
+
+    fn find(&mut self, mac: Mac) -> Option<(Slot, &mut Client)> {
+        self.iter_mut().find(|(_, c)| c.mac == mac)
+    }
+
+    /// A place for a new controller. Rather than turn it away, take the place of one that
+    /// seems to be gone.
+    fn vacancy(&self) -> Option<Slot> {
+        let empty = Slot::all().zip(&self.0).find(|(_, c)| c.is_none());
+        let doubtful = || {
+            self.iter()
+                .find(|(_, c)| !c.is_present())
+                .map(|(slot, _)| slot)
+        };
+        empty.map(|(slot, _)| slot).or_else(doubtful)
+    }
 }
 
 /// What the radio is set up to do. Everything about the beacon, the receive filter and the
@@ -271,8 +142,9 @@ enum Health {
 pub struct Session<U: Usb> {
     pub radio: Radio<U>,
     rec: Recorder,
+    log: Logger,
     cfg: Config,
-    clients: [Option<Client>; MAX_CLIENTS],
+    clients: Clients,
     listening: Listening,
     /// Ignore controllers that connect before this.
     accept_from: u64,
@@ -307,7 +179,7 @@ impl<U: Usb> Session<U> {
         }
         // Learn right away whether the health check can be trusted on this dongle.
         s.check_health()?;
-        s.rec.log(Level::Info, "session", "ready for controllers");
+        s.log.info("ready for controllers");
         Ok(s)
     }
 
@@ -315,9 +187,10 @@ impl<U: Usb> Session<U> {
     pub fn attach(radio: Radio<U>, cfg: Config, rec: Recorder, now: u64) -> Self {
         Self {
             radio,
+            log: rec.logger("session"),
             rec,
             cfg,
-            clients: std::array::from_fn(|_| None),
+            clients: Clients(std::array::from_fn(|_| None)),
             listening: Listening::Normal,
             accept_from: 0,
             next_health: now + HEALTH_INTERVAL,
@@ -332,172 +205,134 @@ impl<U: Usb> Session<U> {
         }
     }
 
-    fn log(&self, level: Level, msg: impl AsRef<str>) {
-        self.rec.log(level, "session", msg);
-    }
-
     /// Controllers that are there as far as we know.
     pub fn connected(&self) -> usize {
-        self.clients
-            .iter()
-            .flatten()
-            .filter(|c| c.lost_at.is_none())
-            .count()
+        self.clients.iter().filter(|(_, c)| c.is_present()).count()
     }
 
     /// Includes controllers that seem to be gone but have not been removed yet.
     pub fn slots_used(&self) -> usize {
-        self.clients.iter().flatten().count()
+        self.clients.iter().count()
     }
 
     pub fn is_pairing(&self) -> bool {
         self.listening.pairing()
     }
 
-    fn slot_of(&self, mac: &Mac) -> Option<u8> {
-        self.clients
-            .iter()
-            .position(|c| c.as_ref().is_some_and(|c| c.mac == *mac))
-            .map(|i| i as u8 + 1)
-    }
-
     pub fn status(&self) -> String {
         let mut s = format!(
             "dongle: {} on channel {}, pairing {}\ncontrollers: {}\n",
-            mac_string(&self.radio.mac),
+            self.radio.mac,
             self.radio.channel(),
             if self.is_pairing() { "on" } else { "off" },
             self.connected()
         );
-        for (i, c) in self.clients.iter().enumerate() {
-            if let Some(c) = c {
-                let e = if c.link.is_encrypted() {
-                    "encrypted"
-                } else {
-                    "not encrypted"
-                };
-                let e = if c.lost_at.is_some() {
-                    "out of contact"
-                } else {
-                    e
-                };
-                s.push_str(&format!("  slot {}: {} ({e})\n", i + 1, mac_string(&c.mac)));
-            }
+        for (slot, c) in self.clients.iter() {
+            let _ = writeln!(s, "  {slot}: {} ({})", c.mac, c.status());
         }
-        s.push_str(&format!(
-            "frames ignored: {} foreign, {} malformed, {} from controllers that are not connected\n",
+        let _ = writeln!(
+            s,
+            "frames ignored: {} foreign, {} malformed, {} from controllers that are not connected",
             self.foreign_frames, self.malformed, self.stray_frames
-        ));
+        );
         s
     }
 
     // ---- input -----------------------------------------------------------------------
 
     pub fn usb_data(&mut self, ep: u8, raw: &[u8], pads: &mut Pads, now: u64) -> Result<()> {
-        let us = self.radio.mac;
-        let msg = wlan::parse(raw, &us);
-        let pipe = if ep == EP_IN_WLAN { 'w' } else { 'c' };
-        match &msg {
-            // Do not record other people's traffic, only that there was some.
-            Message::Ignored(_) => {
-                self.foreign_frames += 1;
-                return Ok(());
-            }
-            Message::Data { gip, from } => {
-                let note = format!("{}: {}", self.name(from), gip::describe(gip));
-                self.rec
-                    .packet(Dir::In, pipe, raw, &note, gip::is_noisy(gip));
-            }
-            m => self
-                .rec
-                .packet(Dir::In, pipe, raw, &format!("{m:02x?}"), false),
-        }
+        let msg = wlan::parse(raw, self.radio.mac);
+        self.record(ep, raw, &msg);
         match msg {
-            Message::Ignored(_) => {}
+            Message::Ignored(_) => self.foreign_frames += 1,
             Message::Malformed(why) => {
                 self.malformed += 1;
-                self.log(Level::Debug, format!("dropped frame: {why}"));
+                self.log.debug(format_args!("dropped frame: {why}"));
             }
             Message::Button => {
-                self.log(Level::Info, "pairing button pressed");
+                self.log.info("pairing button pressed");
                 self.set_pairing(true, now)?;
             }
             Message::Crash => {
-                self.log(
-                    Level::Warn,
-                    "firmware reported a crash, checking whether it still works",
-                );
+                self.log
+                    .warn("firmware reported a crash, checking whether it still works");
                 self.crashed_at.get_or_insert(now);
             }
+            Message::PairRequest(mac) if self.is_pairing() => {
+                self.log.info(format_args!("pairing with {mac}"));
+                self.radio.accept_pairing(mac)?;
+                self.set_pairing(false, now)?;
+            }
             Message::PairRequest(mac) => {
-                if self.is_pairing() {
-                    self.log(Level::Info, format!("pairing with {}", mac_string(&mac)));
-                    self.radio.accept_pairing(&mac)?;
-                    self.set_pairing(false, now)?;
-                } else {
-                    self.log(
-                        Level::Info,
-                        format!("ignored pairing request from {}", mac_string(&mac)),
-                    );
-                }
+                self.log
+                    .info(format_args!("ignored pairing request from {mac}"));
             }
             Message::Associate(mac) => self.associate(mac, pads, now)?,
             Message::Disassociate(mac) => {
-                if let Some(w) = self.slot_of(&mac) {
-                    self.suspect(w, "disconnected", LEFT_WAIT, pads, now)?;
+                if let Some(slot) = self.clients.slot_of(mac) {
+                    self.suspect(slot, "disconnected", LEFT_WAIT, pads, now)?;
                 }
             }
-            Message::ClientLost(w) => self.suspect(w, "out of contact", LOST_WAIT, pads, now)?,
-            Message::EnableEncryption(mac) => {
-                if let Some(w) = self.slot_of(&mac)
-                    && let Some(c) = client(&mut self.clients, w)
-                {
-                    let news = !c.link.is_encrypted();
-                    if c.link.encryption_requested(now) {
-                        self.radio.confirm_encryption(w, &mac)?;
-                        if news {
-                            self.log(Level::Info, format!("slot {w}: encryption on"));
-                        }
-                    } else {
-                        self.log(
-                            Level::Warn,
-                            format!("slot {w}: asked for encryption without a key, ignored"),
-                        );
-                    }
-                }
+            Message::ClientLost(slot) => {
+                self.suspect(slot, "out of contact", LOST_WAIT, pads, now)?;
             }
-            Message::Data { from, gip } => {
-                self.crashed_at = None;
-                self.sign_of_life(now);
-                let Some(wcid) = self.slot_of(&from) else {
-                    self.stray_frames += 1;
-                    if self.stranger.replace(from) != Some(from) {
-                        self.log(
-                            Level::Warn,
-                            format!(
-                                "{} is sending but not connected, ignored",
-                                mac_string(&from)
-                            ),
-                        );
-                    }
-                    return Ok(());
-                };
-                if let Some(c) = client(&mut self.clients, wcid) {
-                    c.link.receive(gip, now);
-                    if c.lost_at.take().is_some() {
-                        self.log(Level::Info, format!("slot {wcid}: still there"));
-                        self.update_led()?;
-                    }
-                    self.pump(wcid, pads, now)?;
-                }
-            }
+            Message::EnableEncryption(mac) => self.enable_encryption(mac, now)?,
+            Message::Data { from, gip } => self.data(from, gip, pads, now)?,
         }
         Ok(())
     }
 
-    fn name(&self, mac: &Mac) -> String {
-        self.slot_of(mac)
-            .map_or_else(|| mac_string(mac), |w| format!("slot {w}"))
+    fn record(&self, ep: u8, raw: &[u8], msg: &Message) {
+        let pipe = if ep == EP_IN_WLAN { 'w' } else { 'c' };
+        let record = |note: fmt::Arguments, noisy| self.rec.packet(Dir::In, pipe, raw, note, noisy);
+        match *msg {
+            // Do not record other people's traffic, only that there was some.
+            Message::Ignored(_) => {}
+            Message::Data { gip, from } => {
+                let (text, noisy) = (Describe(gip), is_noisy(gip));
+                match self.clients.slot_of(from) {
+                    Some(slot) => record(format_args!("{slot}: {text}"), noisy),
+                    None => record(format_args!("{from}: {text}"), noisy),
+                }
+            }
+            _ => record(format_args!("{msg:02x?}"), false),
+        }
+    }
+
+    fn data(&mut self, from: Mac, gip: &[u8], pads: &mut Pads, now: u64) -> Result<()> {
+        self.crashed_at = None;
+        self.sign_of_life(now);
+        let Some((slot, c)) = self.clients.find(from) else {
+            self.stray_frames += 1;
+            if self.stranger.replace(from) != Some(from) {
+                self.log
+                    .warn(format_args!("{from} is sending but not connected, ignored"));
+            }
+            return Ok(());
+        };
+        c.link.receive(gip, now);
+        if c.lost_at.take().is_some() {
+            self.log.info(format_args!("{slot}: still there"));
+            self.update_led()?;
+        }
+        self.pump(slot, pads, now)
+    }
+
+    fn enable_encryption(&mut self, mac: Mac, now: u64) -> Result<()> {
+        let Some((slot, c)) = self.clients.find(mac) else {
+            return Ok(());
+        };
+        let repeated = c.link.is_encrypted();
+        if !c.link.encryption_requested(now) {
+            self.log.warn(format_args!(
+                "{slot}: asked for encryption without a key, ignored"
+            ));
+            return Ok(());
+        }
+        if !repeated {
+            self.log.info(format_args!("{slot}: encryption on"));
+        }
+        self.radio.confirm_encryption(slot, mac)
     }
 
     fn sign_of_life(&mut self, now: u64) {
@@ -511,46 +346,31 @@ impl<U: Usb> Session<U> {
             return Ok(());
         }
         self.sign_of_life(now);
-        let known = self.slot_of(&mac);
-        if let Some(c) = known.and_then(|w| client(&mut self.clients, w))
+        let known = self.clients.find(mac);
+        if let Some((_, c)) = &known
             && !c.link.spoke()
-            && c.lost_at.is_none()
+            && c.is_present()
         {
             // It is still waiting for our answer: repeat it. Once it has sent data, asking
             // again means that it started over.
-            return self.radio.confirm_association(&mac);
+            return self.radio.confirm_association(mac);
         }
-        // Rather than turn it away, take the slot of one that seems to be gone.
-        let free = |s: &Self| s.clients.iter().position(Option::is_none);
-        let doubtful = |s: &Self| {
-            s.clients
-                .iter()
-                .position(|c| c.as_ref().is_some_and(|c| c.lost_at.is_some()))
-        };
-        let slot = known.or_else(|| free(self).or_else(|| doubtful(self)).map(|i| i as u8 + 1));
-        let Some(wcid) = slot else {
-            self.log(Level::Warn, "all 16 slots in use, controller ignored");
+        let known = known.map(|(slot, _)| slot);
+        let Some(slot) = known.or_else(|| self.clients.vacancy()) else {
+            self.log.warn("all slots in use, controller ignored");
             return Ok(());
         };
-        self.log(
-            Level::Info,
-            format!("slot {wcid}: {} connected", mac_string(&mac)),
-        );
-        if client(&mut self.clients, wcid).is_some() {
+        self.log.info(format_args!("{slot}: {mac} connected"));
+        if self.clients.get(slot).is_some() {
             // Forget the old encryption key before the controller starts over.
-            self.radio.clear_key(wcid)?;
-            pads.release(&mac);
+            self.radio.clear_key(slot)?;
+            pads.release(mac);
         }
-        self.radio.add_client(wcid, &mac)?;
-        let link = Link::new(
-            format!("slot {wcid}"),
-            self.cfg.led_brightness,
-            self.rec.clone(),
-            now,
-        );
-        self.clients[usize::from(wcid) - 1] = Some(Client {
+        self.radio.add_client(slot, mac)?;
+        let log = self.rec.logger("gip").named(slot);
+        *self.clients.entry(slot) = Some(Client {
             mac,
-            link,
+            link: Link::new(log, self.cfg.led_brightness, now),
             lost_at: None,
         });
         self.update_led()
@@ -558,89 +378,69 @@ impl<U: Usb> Session<U> {
 
     /// Something says that a controller is gone. Such news can be wrong or out of date, so let
     /// go of its buttons, ask it, and forget it only if nothing comes back.
-    fn suspect(&mut self, wcid: u8, why: &str, wait: u64, pads: &mut Pads, now: u64) -> Result<()> {
-        let Some(c) = client(&mut self.clients, wcid) else {
+    fn suspect(
+        &mut self,
+        slot: Slot,
+        why: &str,
+        wait: u64,
+        pads: &mut Pads,
+        now: u64,
+    ) -> Result<()> {
+        let Some(c) = self.clients.get(slot) else {
             return Ok(());
         };
         let believe_at = now + wait;
-        if c.lost_at.is_some_and(|t| t <= believe_at) {
-            return Ok(());
+        match c.lost_at {
+            Some(t) if t <= believe_at => return Ok(()),
+            Some(_) => {}
+            None => self.log.info(format_args!("{slot}: {} {why}", c.mac)),
         }
-        let first = c.lost_at.replace(believe_at).is_none();
-        let mac = c.mac;
+        c.lost_at = Some(believe_at);
         c.link.suspect(now);
-        pads.release(&mac);
-        if first {
-            self.log(
-                Level::Info,
-                format!("slot {wcid}: {} {why}", mac_string(&mac)),
-            );
-        }
+        pads.release(c.mac);
         self.update_led()
     }
 
-    fn remove(&mut self, wcid: u8, pads: &mut Pads) -> Result<()> {
-        let slot = usize::from(wcid)
-            .checked_sub(1)
-            .and_then(|i| self.clients.get_mut(i));
-        let Some(c) = slot.and_then(Option::take) else {
+    fn remove(&mut self, slot: Slot, pads: &mut Pads) -> Result<()> {
+        let Some(c) = self.clients.entry(slot).take() else {
             return Ok(());
         };
-        self.log(
-            Level::Info,
-            format!("slot {wcid}: {} removed", mac_string(&c.mac)),
-        );
-        pads.release(&c.mac);
-        self.radio.remove_client(wcid)?;
+        self.log.info(format_args!("{slot}: {} removed", c.mac));
+        pads.release(c.mac);
+        self.radio.remove_client(slot)?;
         self.update_led()
-    }
-
-    fn flush_link(radio: &mut Radio<U>, wcid: u8, c: &mut Client) -> Result<()> {
-        for p in c.link.take_packets() {
-            let note = format!("slot {wcid}: {}", gip::describe(&p.data));
-            radio.send_data(
-                wcid,
-                &c.mac,
-                c.link.is_encrypted(),
-                &p.data,
-                &note,
-                gip::is_noisy(&p.data),
-            )?;
-        }
-        Ok(())
     }
 
     /// Carry out what a controller's link decided.
-    fn pump(&mut self, wcid: u8, pads: &mut Pads, now: u64) -> Result<()> {
-        let Some(c) = client(&mut self.clients, wcid) else {
+    fn pump(&mut self, slot: Slot, pads: &mut Pads, now: u64) -> Result<()> {
+        let Some(c) = self.clients.get(slot) else {
             return Ok(());
         };
-        Self::flush_link(&mut self.radio, wcid, c)?;
+        flush(&mut self.radio, slot, c)?;
+        let mac = c.mac;
         for e in c.link.take_events() {
             match e {
                 Event::Ready => {
-                    pads.keep(&c.mac, now);
+                    pads.keep(mac, now);
                     self.good_channel = Some(self.radio.channel());
                 }
-                Event::Input(i) => pads.update(&c.mac, |s| s.set_input(i)),
-                Event::Guide(down) => pads.update(&c.mac, |s| s.set_guide(down)),
-                Event::Battery(s) => pads.battery(&c.mac, s),
-                Event::SessionKey(k) => self.radio.set_key(wcid, &k)?,
+                Event::Input(i) => pads.update(mac, |s| s.set_input(i)),
+                Event::Guide(down) => pads.update(mac, |s| s.set_guide(down)),
+                Event::Battery(status) => pads.battery(mac, status),
+                Event::SessionKey(key) => self.radio.set_key(slot, &key)?,
                 // Deliberate, so do not keep the gamepad around.
                 Event::Off => {
-                    pads.remove(&c.mac);
-                    return self.suspect(wcid, "turned off", LEFT_WAIT, pads, now);
+                    pads.remove(mac);
+                    return self.suspect(slot, "turned off", LEFT_WAIT, pads, now);
                 }
-                Event::Silent => return self.suspect(wcid, "silent", LOST_WAIT, pads, now),
+                Event::Silent => return self.suspect(slot, "silent", LOST_WAIT, pads, now),
                 Event::Unresponsive => {
-                    self.rec.log(
-                        Level::Warn,
-                        "session",
-                        format!("slot {wcid}: controller never answered, turning it off"),
-                    );
+                    self.log.warn(format_args!(
+                        "{slot}: controller never answered, turning it off"
+                    ));
                     c.link.power_off();
-                    Self::flush_link(&mut self.radio, wcid, c)?;
-                    return self.remove(wcid, pads);
+                    flush(&mut self.radio, slot, c)?;
+                    return self.remove(slot, pads);
                 }
             }
         }
@@ -666,7 +466,7 @@ impl<U: Usb> Session<U> {
             (_, false) => return Ok(()),
         }
         self.apply_listening()?;
-        self.log(Level::Info, if on { "pairing on" } else { "pairing off" });
+        self.log.info(if on { "pairing on" } else { "pairing off" });
         self.update_led()
     }
 
@@ -677,11 +477,9 @@ impl<U: Usb> Session<U> {
 
     /// Ask every controller to turn itself off.
     pub fn power_off_all(&mut self) -> Result<()> {
-        for (i, c) in self.clients.iter_mut().enumerate() {
-            if let Some(c) = c {
-                c.link.power_off();
-                Self::flush_link(&mut self.radio, i as u8 + 1, c)?;
-            }
+        for (slot, c) in self.clients.iter_mut() {
+            c.link.power_off();
+            flush(&mut self.radio, slot, c)?;
         }
         Ok(())
     }
@@ -699,34 +497,38 @@ impl<U: Usb> Session<U> {
     // ---- time ------------------------------------------------------------------------
 
     pub fn next_wake(&self, pads: &Pads, now: u64) -> u64 {
-        let present = self
-            .clients
-            .iter()
-            .flatten()
-            .filter(|c| c.lost_at.is_none() && c.link.is_ready());
-        let motors = present.map(|c| {
-            let (level, until) = pads.rumble(&c.mac, now);
-            c.link.motors_due(level).min(until)
-        });
-        motors.min().unwrap_or(u64::MAX).min(now + TICK).max(now)
+        let clients = || self.clients.iter().map(|(_, c)| c);
+        let tick = if clients().next().is_some() || self.is_pairing() {
+            TICK
+        } else {
+            IDLE_TICK
+        };
+        clients()
+            .filter(|c| c.is_present() && c.link.is_ready())
+            .map(|c| {
+                let (levels, until) = pads.rumble(c.mac, now);
+                c.link.motors_due(levels).min(until)
+            })
+            .fold(now + tick, u64::min)
+            .max(now)
     }
 
     pub fn tick(&mut self, pads: &mut Pads, now: u64) -> Result<()> {
-        for wcid in 1..=MAX_CLIENTS as u8 {
-            let Some(c) = client(&mut self.clients, wcid) else {
+        for slot in Slot::all() {
+            let Some(c) = self.clients.get(slot) else {
                 continue;
             };
             if c.lost_at.is_some_and(|t| now >= t) {
-                self.remove(wcid, pads)?;
+                self.remove(slot, pads)?;
                 continue;
             }
-            c.link.tick(c.lost_at.is_some(), now);
-            if c.lost_at.is_none() && c.link.is_ready() {
-                pads.keep(&c.mac, now);
-                let (level, until) = pads.rumble(&c.mac, now);
-                c.link.drive_motors(level, until, now);
+            c.link.tick(!c.is_present(), now);
+            if c.is_present() && c.link.is_ready() {
+                pads.keep(c.mac, now);
+                let (levels, until) = pads.rumble(c.mac, now);
+                c.link.drive_motors(levels, until, now);
             }
-            self.pump(wcid, pads, now)?;
+            self.pump(slot, pads, now)?;
         }
         match self.listening {
             Listening::Pairing { until, .. } if now >= until => self.set_pairing(false, now)?,
@@ -743,7 +545,7 @@ impl<U: Usb> Session<U> {
             _ => {}
         }
         if self.crashed_at.is_some_and(|t| now >= t + CRASH_WAIT) {
-            return Err(crate::usb::Error::Unhealthy("firmware crashed".into()));
+            return Err(Error::Unhealthy("firmware crashed".into()));
         }
         if now >= self.next_health {
             self.next_health = now + HEALTH_INTERVAL;
@@ -754,7 +556,6 @@ impl<U: Usb> Session<U> {
     }
 
     fn check_health(&mut self) -> Result<()> {
-        use crate::usb::Error;
         let strikes = match self.health {
             Health::Unusable => return Ok(()),
             Health::Untested => None,
@@ -763,15 +564,13 @@ impl<U: Usb> Session<U> {
         match (self.radio.health(), strikes) {
             (Ok(()), _) => self.health = Health::Usable { strikes: 0 },
             (Err(Error::Unhealthy(e)), None) => {
-                self.log(
-                    Level::Warn,
-                    format!("health check not usable on this dongle ({e})"),
-                );
+                self.log
+                    .warn(format_args!("health check not usable on this dongle ({e})"));
                 self.health = Health::Unusable;
             }
             (Err(e @ Error::Unhealthy(_)), Some(strikes)) => {
                 let strikes = strikes + 1;
-                self.log(Level::Warn, format!("{e} (strike {strikes})"));
+                self.log.warn(format_args!("{e} (strike {strikes})"));
                 self.health = Health::Usable { strikes };
                 if strikes >= HEALTH_STRIKES {
                     return Err(e);
@@ -799,19 +598,29 @@ impl<U: Usb> Session<U> {
             return Ok(());
         }
         if repairs >= REPAIRS {
-            self.log(
-                Level::Warn,
-                "radio setup does not read back as written, no longer checking it",
-            );
+            self.log
+                .warn("radio setup does not read back as written, no longer checking it");
             self.repairs = None;
             return Ok(());
         }
-        self.log(Level::Warn, "radio lost its setup, repeating it");
+        self.log.warn("radio lost its setup, repeating it");
         self.repairs = Some(repairs + 1);
         self.apply_listening()
     }
 }
 
-fn client(clients: &mut [Option<Client>], wcid: u8) -> Option<&mut Client> {
-    clients.get_mut(usize::from(wcid).checked_sub(1)?)?.as_mut()
+/// Send what a controller's link has to say.
+fn flush<U: Usb>(radio: &mut Radio<U>, slot: Slot, c: &mut Client) -> Result<()> {
+    for data in c.link.take_packets() {
+        let note = format_args!("{slot}: {}", Describe(&data));
+        radio.send_data(
+            slot,
+            c.mac,
+            c.link.is_encrypted(),
+            &data,
+            note,
+            is_noisy(&data),
+        )?;
+    }
+    Ok(())
 }

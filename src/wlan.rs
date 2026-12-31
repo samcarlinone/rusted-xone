@@ -1,6 +1,7 @@
 //! Message and 802.11 framing between us, the chip and the controllers.
 
-pub type Mac = [u8; 6];
+use crate::bytes::ReadLe;
+use crate::ids::{Mac, Slot};
 
 pub const SUBTYPE_ASSOC_RESP: u8 = 0x10;
 pub const SUBTYPE_RESERVED: u8 = 0x70;
@@ -8,10 +9,6 @@ pub const SUBTYPE_RESERVED: u8 = 0x70;
 const TXWI_LEN: usize = 20;
 const RXWI_LEN: usize = 32;
 const RXINFO_L2PAD: u32 = 1 << 14;
-
-pub fn mac_string(m: &Mac) -> String {
-    m.map(|b| format!("{b:02x}")).join(":")
-}
 
 /// Wrap a body for the chip: header, padding to four bytes, four zero bytes.
 pub fn frame_message(info: u32, body: &[u8]) -> Vec<u8> {
@@ -34,27 +31,27 @@ pub fn txwi(wcid: u8, len: usize) -> [u8; TXWI_LEN] {
     t
 }
 
-pub fn mgmt_header(subtype: u8, to: &Mac, us: &Mac) -> Vec<u8> {
+pub fn mgmt_header(subtype: u8, to: Mac, us: Mac) -> Vec<u8> {
     let mut h = vec![subtype, 0, 0, 0];
-    h.extend(to);
-    h.extend(us);
-    h.extend(us);
+    h.extend(*to);
+    h.extend(*us);
+    h.extend(*us);
     h.extend([0, 0]);
     h
 }
 
-pub fn qos_header(to: &Mac, us: &Mac, encrypted: bool) -> Vec<u8> {
+pub fn qos_header(to: Mac, us: Mac, encrypted: bool) -> Vec<u8> {
     // QoS data, from access point; duration 144 us.
     let mut h = vec![0x88, if encrypted { 0x42 } else { 0x02 }, 144, 0];
-    h.extend(to);
-    h.extend(us);
-    h.extend(us);
+    h.extend(*to);
+    h.extend(*us);
+    h.extend(*us);
     h.extend([0, 0, 0, 0]);
     h
 }
 
-pub fn beacon(us: &Mac, channel: u8, pairing: bool) -> Vec<u8> {
-    let mut frame = mgmt_header(0x80, &[0xff; 6], us);
+pub fn beacon(us: Mac, channel: u8, pairing: bool) -> Vec<u8> {
+    let mut frame = mgmt_header(0x80, Mac([0xff; 6]), us);
     frame.extend([0; 8]); // timestamp, filled in by the chip
     frame.extend(100u16.to_le_bytes()); // interval
     frame.extend(0xc631u16.to_le_bytes()); // capabilities
@@ -78,7 +75,7 @@ pub enum Message<'a> {
     Button,
     /// The firmware lost contact with the controller in this slot. It does not say which
     /// controller that was, and the slot may have a new one by the time we read this.
-    ClientLost(u8),
+    ClientLost(Slot),
     /// The firmware crashed.
     Crash,
     Associate(Mac),
@@ -95,7 +92,7 @@ pub enum Message<'a> {
 }
 
 /// Decode one USB message. `us` is the dongle's own address.
-pub fn parse<'a>(raw: &'a [u8], us: &Mac) -> Message<'a> {
+pub fn parse<'a>(raw: &'a [u8], us: Mac) -> Message<'a> {
     let Some((info, rest)) = raw.split_first_chunk::<4>() else {
         return Message::Malformed("short message");
     };
@@ -110,9 +107,9 @@ pub fn parse<'a>(raw: &'a [u8], us: &Mac) -> Message<'a> {
         (0, _) | (1, 0x0c) => parse_wlan(body, us),
         (1, 0x04) => Message::Button,
         (1, 0x0d) => Message::Crash,
-        (1, 0x0e) => match body.first() {
-            Some(&w) => Message::ClientLost(w),
-            None => Message::Malformed("empty client-lost event"),
+        (1, 0x0e) => match body.first().copied().and_then(Slot::from_wcid) {
+            Some(slot) => Message::ClientLost(slot),
+            None => Message::Malformed("bad client-lost event"),
         },
         (1, 0x0a) => Message::Ignored("channel event"),
         _ => Message::Ignored("unknown event"),
@@ -132,16 +129,14 @@ fn header_len(fc: u16) -> usize {
     }
 }
 
-fn parse_wlan<'a>(body: &'a [u8], us: &Mac) -> Message<'a> {
-    if body.len() < RXWI_LEN + 2 {
+fn parse_wlan<'a>(body: &'a [u8], us: Mac) -> Message<'a> {
+    let (wi, frame) = body.split_at_checked(RXWI_LEN).unwrap_or_default();
+    // There is a slot number in here too, but it is only as good as the chip's table: go by the
+    // address instead.
+    let (Some(rxinfo), Some(ctl), Some(fc)) = (wi.u32_at(0), wi.u32_at(4), frame.u16_at(0)) else {
         return Message::Malformed("short radio frame");
-    }
-    let (wi, frame) = body.split_at(RXWI_LEN);
-    let word = |i: usize| u32::from_le_bytes([wi[i], wi[i + 1], wi[i + 2], wi[i + 3]]);
-    // The slot number in here is only as good as the chip's table: go by the address instead.
-    let (rxinfo, ctl) = (word(0), word(4));
+    };
     let mpdu = (ctl >> 16 & 0x3fff) as usize;
-    let fc = u16::from_le_bytes([frame[0], frame[1]]);
     let hdr = header_len(fc);
     let pad = if rxinfo & RXINFO_L2PAD != 0 { 2 } else { 0 };
     // The chip hears its own beacons and reports a length it does not deliver.
@@ -152,27 +147,23 @@ fn parse_wlan<'a>(body: &'a [u8], us: &Mac) -> Message<'a> {
         return Message::Ignored("short or control frame");
     }
     let payload = &frame[hdr + pad..mpdu + pad];
-    let (to, from) = (&frame[4..10], &frame[10..16]);
+    let address = |at: usize| Mac(std::array::from_fn(|i| frame[at + i]));
+    let (to, from) = (address(4), address(10));
     // With the wide filter we also hear other networks. Their association requests must not
     // be taken for ours.
     if to != us {
         return Message::Ignored("frame for someone else");
     }
-    let mut addr = [0; 6];
-    addr.copy_from_slice(from);
-    if addr[0] & 1 != 0 || addr == [0; 6] {
+    if from[0] & 1 != 0 || from == Mac([0; 6]) {
         return Message::Malformed("bad sender address");
     }
     match fc & 0xfc {
-        0x88 => Message::Data {
-            from: addr,
-            gip: payload,
-        },
-        0x00 => Message::Associate(addr),
-        0xa0 => Message::Disassociate(addr),
+        0x88 => Message::Data { from, gip: payload },
+        0x00 => Message::Associate(from),
+        0xa0 => Message::Disassociate(from),
         0x70 => match payload {
-            [0x70, 0x01, ..] => Message::PairRequest(addr),
-            [0x70, 0x10, ..] => Message::EnableEncryption(addr),
+            [0x70, 0x01, ..] => Message::PairRequest(from),
+            [0x70, 0x10, ..] => Message::EnableEncryption(from),
             [0x70, _, ..] => Message::Ignored("unknown controller command"),
             _ => Message::Malformed("bad controller command"),
         },

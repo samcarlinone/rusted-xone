@@ -1,8 +1,8 @@
 //! Virtual gamepads through the kernel's `/dev/uhid`.
 
+use crate::ids::Mac;
 use crate::pad::{self, Output, PadFactory, VirtualPad};
-use crate::recorder::{Dir, Level, Recorder};
-use crate::wlan::{Mac, mac_string};
+use crate::recorder::{Dir, Logger, Recorder};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -45,7 +45,7 @@ struct UhidPad {
     battery: Arc<AtomicU8>,
 }
 
-fn create_event(mac: &Mac) -> Vec<u8> {
+fn create_event(mac: Mac) -> Vec<u8> {
     fn text(e: &mut Vec<u8>, s: &str, len: usize) {
         let end = e.len() + len;
         e.extend(&s.as_bytes()[..s.len().min(len - 1)]);
@@ -55,7 +55,7 @@ fn create_event(mac: &Mac) -> Vec<u8> {
     text(&mut e, pad::NAME, 128);
     text(&mut e, "rusted-xone", 64);
     // Lets Steam and the desktop tell controllers apart.
-    text(&mut e, &mac_string(mac), 64);
+    text(&mut e, &mac.to_string(), 64);
     e.extend((pad::DESCRIPTOR.len() as u16).to_ne_bytes());
     e.extend(BUS_BLUETOOTH.to_ne_bytes());
     for v in [pad::VENDOR, pad::PRODUCT, pad::VERSION, 0] {
@@ -73,23 +73,24 @@ fn input_event(report: &[u8]) -> Vec<u8> {
 }
 
 impl PadFactory for UhidFactory {
-    fn create(&mut self, mac: &Mac) -> io::Result<Box<dyn VirtualPad>> {
+    fn create(&mut self, mac: Mac) -> io::Result<Box<dyn VirtualPad>> {
         let mut file = File::options().read(true).write(true).open("/dev/uhid")?;
         file.write_all(&create_event(mac))?;
         let closing = Arc::new(AtomicBool::new(false));
         // "Full" until the controller tells us otherwise, which it does right away.
         let battery = Arc::new(AtomicU8::new(0x83));
         let reader = file.try_clone()?;
-        let (stop, on_output, rec, mac) = (
+        let (stop, on_output, log, rec, mac) = (
             closing.clone(),
             self.on_output.clone(),
+            self.rec.logger("uhid"),
             self.rec.clone(),
-            *mac,
+            mac,
         );
         let level = battery.clone();
         std::thread::Builder::new()
             .name("uhid".into())
-            .spawn(move || read_loop(reader, &stop, &level, &rec, |o| on_output(mac, o)))?;
+            .spawn(move || read_loop(reader, &stop, &level, &log, &rec, |o| on_output(mac, o)))?;
         Ok(Box::new(UhidPad {
             file,
             closing,
@@ -121,6 +122,7 @@ fn read_loop(
     mut file: File,
     stop: &AtomicBool,
     battery: &AtomicU8,
+    log: &Logger,
     rec: &Recorder,
     on_output: impl Fn(Output),
 ) {
@@ -140,7 +142,7 @@ fn read_loop(
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                rec.log(Level::Warn, "uhid", format!("read failed: {e}"));
+                log.warn(format_args!("read failed: {e}"));
                 return;
             }
         };

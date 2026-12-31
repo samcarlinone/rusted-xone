@@ -8,6 +8,7 @@
 //! Controller 0 is known and uses the old handshake, 1 is known and uses the new one, 2 is
 //! new to the dongle.
 
+use rusted_xone::ids::Mac;
 use rusted_xone::recorder::{hex, unhex};
 use rusted_xone::sim::{Controller, Dongle, Faults};
 use std::collections::VecDeque;
@@ -178,12 +179,12 @@ fn main() {
         std::fs::write(path, rusted_xone::sim::firmware_image()).expect("cannot write firmware");
         return;
     }
-    let known = |i, v| Controller::new([0x7e, 0xed, 0x80, 0, 0, i], v, true);
+    let known = |i, v| Controller::new(Mac([0x7e, 0xed, 0x80, 0, 0, i]), v, true);
     let mut d = Dongle::new(
         vec![
             known(1, 1),
             known(2, 2),
-            Controller::new([0x7e, 0xed, 0x80, 0, 0, 3], 2, false),
+            Controller::new(Mac([0x7e, 0xed, 0x80, 0, 0, 3]), 2, false),
         ],
         7,
     );

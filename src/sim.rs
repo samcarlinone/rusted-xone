@@ -6,8 +6,8 @@
 //! It cannot prove anything about real radio behaviour.
 
 use crate::auth::*;
+use crate::ids::Mac;
 use crate::usb::{EP_IN_CMD, EP_IN_WLAN, Error, Result, Usb};
-use crate::wlan::Mac;
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use p256::elliptic_curve::Generate;
@@ -691,7 +691,7 @@ impl Dongle {
     }
 
     pub fn mac(&self) -> Mac {
-        self.bytes(0x1008, 6).try_into().unwrap()
+        Mac(self.bytes(0x1008, 6).try_into().unwrap())
     }
 
     /// Whether controllers can hear the dongle at all.
@@ -702,7 +702,7 @@ impl Dongle {
             && self.reg(0x1114) & 0x1f_0000 == 0x1f_0000
             && self.reg(0x130 | CFG) & 1 << 19 == 0
             && self.bytes(0xc000 + 20, 1) == [0x80]
-            && self.bytes(0xc000 + 20 + 10, 6) == self.mac()
+            && self.bytes(0xc000 + 20 + 10, 6) == *self.mac()
     }
 
     pub fn advertises_pairing(&self) -> bool {
@@ -710,8 +710,8 @@ impl Dongle {
         self.on_air() && self.bytes(0xc000 + 66, 1) == [1]
     }
 
-    fn slot(&self, mac: &Mac) -> Option<u8> {
-        (1..=16).find(|w| self.bytes(0x1800 + u32::from(*w) * 8, 6) == mac)
+    fn slot(&self, mac: Mac) -> Option<u8> {
+        (1..=16).find(|w| self.bytes(0x1800 + u32::from(*w) * 8, 6) == *mac)
     }
 
     // ---- USB -------------------------------------------------------------------------
@@ -887,10 +887,10 @@ impl Dongle {
         if self.reg(0x1004) != 0x0c || f.len() < 24 {
             return;
         }
-        let to: Mac = f[4..10].try_into().unwrap();
-        let slot = self.slot(&to);
+        let to = Mac(f[4..10].try_into().unwrap());
+        let slot = self.slot(to);
         let us = self.mac();
-        if f[10..16] != us {
+        if f[10..16] != *us {
             self.violations
                 .push("frame sent from a foreign address".into());
         }
@@ -955,17 +955,17 @@ impl Dongle {
             }
             let went_off = self.controllers[i].phase == Phase::Off;
             for g in out {
-                self.receive_air(&to, 0x88, &g);
+                self.receive_air(to, 0x88, &g);
             }
             if went_off {
-                self.receive_air(&to, 0xa0, &[8, 0]);
+                self.receive_air(to, 0xa0, &[8, 0]);
                 return;
             }
         }
     }
 
     /// A frame from a controller arrives at the dongle.
-    fn receive_air(&mut self, from: &Mac, kind: u8, payload: &[u8]) {
+    fn receive_air(&mut self, from: Mac, kind: u8, payload: &[u8]) {
         if self.hung || self.gone || self.rng.chance(self.faults.drop) {
             return;
         }
@@ -979,9 +979,9 @@ impl Dongle {
         wi[4..8].copy_from_slice(&(len << 16 | u32::from(slot)).to_le_bytes());
         let mut f = wi.to_vec();
         f.extend([kind, u8::from(kind == 0x88), 0, 0]);
-        f.extend(us);
-        f.extend(from);
-        f.extend(us);
+        f.extend(*us);
+        f.extend(*from);
+        f.extend(*us);
         f.resize(32 + hdr + if l2pad { 2 } else { 0 }, 0);
         f.extend(payload);
         self.emit(EP_IN_WLAN, 0, &f);
@@ -1053,9 +1053,9 @@ impl Dongle {
                     if hears && now >= c.next_try {
                         c.next_try = now + 100 * MS;
                         if c.paired {
-                            self.receive_air(&mac, 0x00, &[0; 8]);
+                            self.receive_air(mac, 0x00, &[0; 8]);
                         } else if pairing {
-                            self.receive_air(&mac, 0x70, &[0x70, 0x01, 0, 0, 0, 0]);
+                            self.receive_air(mac, 0x70, &[0x70, 0x01, 0, 0, 0, 0]);
                         }
                     }
                     continue;
@@ -1065,12 +1065,12 @@ impl Dongle {
                     // Keep asking until the host confirms.
                     if c.want_encryption.is_some_and(|t| now >= t) {
                         c.want_encryption = Some(now + 200 * MS);
-                        self.receive_air(&mac, 0x70, &[0x70, 0x10, 0, 0]);
+                        self.receive_air(mac, 0x70, &[0x70, 0x10, 0, 0]);
                     }
                 }
             }
             for g in out {
-                self.receive_air(&mac, 0x88, &g);
+                self.receive_air(mac, 0x88, &g);
             }
         }
     }
@@ -1134,9 +1134,9 @@ impl Usb for SimUsb {
             .control_out(request, value, index, data);
         Ok(())
     }
-    fn bulk_out(&mut self, data: &[u8]) -> Result<()> {
+    fn bulk_out(&mut self, data: Vec<u8>) -> Result<()> {
         self.check()?;
-        self.dongle.borrow_mut().bulk_out(data);
+        self.dongle.borrow_mut().bulk_out(&data);
         Ok(())
     }
     fn flush(&mut self) -> Result<()> {

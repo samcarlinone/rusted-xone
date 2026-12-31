@@ -4,8 +4,9 @@
 //! memory at all times, so a glitch can be reported after it happened. In debug mode every
 //! line also goes straight to a file.
 
+use crate::time::SEC;
 use std::collections::VecDeque;
-use std::fmt::Write as _;
+use std::fmt::{self, Display, Write as _};
 use std::fs::File;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -80,6 +81,46 @@ pub struct Recorder {
     inner: Arc<Mutex<Inner>>,
 }
 
+/// Writes messages for one part of the driver, or for one named thing in it.
+#[derive(Clone)]
+pub struct Logger {
+    rec: Recorder,
+    area: &'static str,
+    name: Option<String>,
+}
+
+impl Logger {
+    /// Start every message with this name.
+    pub fn named(self, name: impl Display) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            ..self
+        }
+    }
+
+    fn log(&self, level: Level, msg: impl Display) {
+        match &self.name {
+            Some(name) => self
+                .rec
+                .log(level, self.area, format_args!("{name}: {msg}")),
+            None => self.rec.log(level, self.area, msg),
+        }
+    }
+
+    pub fn debug(&self, msg: impl Display) {
+        self.log(Level::Debug, msg);
+    }
+    pub fn info(&self, msg: impl Display) {
+        self.log(Level::Info, msg);
+    }
+    pub fn warn(&self, msg: impl Display) {
+        self.log(Level::Warn, msg);
+    }
+    pub fn error(&self, msg: impl Display) {
+        self.log(Level::Error, msg);
+    }
+}
+
 impl Recorder {
     /// `print_from`: also print messages of at least this level to stderr (the journal).
     pub fn new(print_from: Option<Level>) -> Self {
@@ -112,9 +153,17 @@ impl Recorder {
         self.start.elapsed().as_micros() as u64
     }
 
-    pub fn log(&self, level: Level, area: &str, msg: impl AsRef<str>) {
-        let msg = msg.as_ref();
-        let t = stamp(self.now());
+    /// Messages from one part of the driver.
+    pub fn logger(&self, area: &'static str) -> Logger {
+        Logger {
+            rec: self.clone(),
+            area,
+            name: None,
+        }
+    }
+
+    pub fn log(&self, level: Level, area: &str, msg: impl Display) {
+        let t = Stamp(self.now());
         let mut inner = self.lock();
         if inner.print_from.is_some_and(|min| level >= min) {
             eprintln!("{area}: {msg}");
@@ -133,24 +182,19 @@ impl Recorder {
     }
 
     /// Record traffic. `what` names the pipe: `w` WLAN in, `c` command in, `b` bulk out.
-    pub fn packet(&self, dir: Dir, what: char, data: &[u8], note: &str, noisy: bool) {
-        let mut line = String::with_capacity(20 + data.len() * 2 + note.len());
-        line.push_str(&stamp(self.now()));
-        line.push(' ');
-        line.push(if dir == Dir::In { '<' } else { '>' });
-        line.push(what);
-        line.push(' ');
+    pub fn packet(&self, dir: Dir, what: char, data: &[u8], note: impl Display, noisy: bool) {
+        let direction = if dir == Dir::In { '<' } else { '>' };
+        // Room for a typical note, so that this rarely has to grow.
+        let mut line = String::with_capacity(80 + data.len() * 2);
+        let _ = write!(line, "{} {direction}{what} ", Stamp(self.now()));
         push_hex(&mut line, data);
-        if !note.is_empty() {
-            line.push_str(" # ");
-            line.push_str(note);
-        }
+        let _ = write!(line, " # {note}");
         self.lock().add(line, noisy);
     }
 
     /// Record something high-volume that is not a packet.
     pub fn trace(&self, msg: &str) {
-        let line = format!("{} . {msg}", stamp(self.now()));
+        let line = format!("{} . {msg}", Stamp(self.now()));
         self.lock().add(line, false);
     }
 
@@ -219,14 +263,22 @@ impl Inner {
     }
 }
 
-fn stamp(us: u64) -> String {
-    format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+/// A time in seconds.
+pub struct Stamp(pub u64);
+
+impl Display for Stamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{:06}", self.0 / SEC, self.0 % SEC)
+    }
 }
 
-pub fn push_hex(out: &mut String, data: &[u8]) {
-    for b in data {
-        let _ = write!(out, "{b:02x}");
-    }
+fn push_hex(out: &mut String, data: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    out.extend(
+        data.iter()
+            .flat_map(|b| [b >> 4, b & 15])
+            .map(|digit| char::from(DIGITS[usize::from(digit)])),
+    );
 }
 
 pub fn hex(data: &[u8]) -> String {

@@ -1,12 +1,14 @@
 //! Feed the received packets of a debug file through the driver again, without hardware.
 
 use crate::config::Config;
+use crate::ids::Mac;
 use crate::pad::{PadFactory, VirtualPad};
+use crate::pads::Pads;
 use crate::radio::Radio;
-use crate::recorder::{Recorder, unhex};
-use crate::session::{Pads, SEC, Session};
+use crate::recorder::{Recorder, Stamp, unhex};
+use crate::session::Session;
+use crate::time::SEC;
 use crate::usb::{EP_IN_CMD, EP_IN_WLAN, Result, Usb};
-use crate::wlan::{Mac, mac_string};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -25,7 +27,7 @@ impl Usb for NullUsb {
     fn control_out(&mut self, _: u8, _: u16, _: u16, _: &[u8]) -> Result<()> {
         Ok(())
     }
-    fn bulk_out(&mut self, _: &[u8]) -> Result<()> {
+    fn bulk_out(&mut self, _: Vec<u8>) -> Result<()> {
         Ok(())
     }
     fn flush(&mut self) -> Result<()> {
@@ -40,8 +42,8 @@ struct CountingPads(Counts);
 struct CountingPad(Mac, Counts);
 
 impl PadFactory for CountingPads {
-    fn create(&mut self, mac: &Mac) -> std::io::Result<Box<dyn VirtualPad>> {
-        Ok(Box::new(CountingPad(*mac, self.0.clone())))
+    fn create(&mut self, mac: Mac) -> std::io::Result<Box<dyn VirtualPad>> {
+        Ok(Box::new(CountingPad(mac, self.0.clone())))
     }
 }
 impl VirtualPad for CountingPad {
@@ -64,10 +66,6 @@ fn time(s: &str) -> Option<u64> {
         .ok()?
         .checked_mul(SEC)?
         .checked_add(b.parse().ok()?)
-}
-
-fn mac(s: &str) -> Option<Mac> {
-    unhex(&s.replace(':', ""))?.try_into().ok()
 }
 
 /// Returns the driver's messages, each with the time it would have appeared.
@@ -99,7 +97,7 @@ pub fn replay(text: &str) -> Vec<String> {
         if kind == "I"
             && let Some(m) = rest
                 .split_once("dongle address ")
-                .and_then(|(_, a)| mac(a.trim()))
+                .and_then(|(_, a)| a.trim().parse().ok())
         {
             pads.dongle_failed();
             session = Some(new_session(m, now));
@@ -120,14 +118,14 @@ pub fn replay(text: &str) -> Vec<String> {
             let guess = raw
                 .get(40..46)
                 .and_then(|b| b.try_into().ok())
-                .unwrap_or([0; 6]);
+                .map_or(Mac([0; 6]), Mac);
             new_session(guess, now)
         });
         let result = s
             .tick(&mut pads, now)
             .and_then(|()| s.usb_data(ep, &raw, &mut pads, now));
         pads.tick(now);
-        let stamp = format!("{}.{:06}", now / SEC, now % SEC);
+        let stamp = Stamp(now);
         out.extend(
             rec.take_captured()
                 .into_iter()
@@ -141,7 +139,7 @@ pub fn replay(text: &str) -> Vec<String> {
     }
     out.push(format!("{packets} packets replayed"));
     for (m, n) in counts.borrow().iter() {
-        out.push(format!("{}: {n} gamepad updates", mac_string(m)));
+        out.push(format!("{m}: {n} gamepad updates"));
     }
     out
 }

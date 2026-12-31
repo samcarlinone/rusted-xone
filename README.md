@@ -67,7 +67,8 @@ Also useful: `/home/.rusted-xone/rusted-xone status`, and `help` for the rest. S
     cargo test                       # whole stack against a simulated dongle, in virtual time
     SEEDS=1000 cargo test --release bad_radio    # thorough run on a terrible radio link
     rusted-xone replay FILE          # feed a debug file through the driver
-    packaging/package.sh             # build the archive (needs the musl target)
+    cargo fmt && cargo clippy --all-targets --features sim -- -D warnings    # before every commit
+    packaging/package.sh             # check and build the archive (needs the musl target)
     cargo build --features sim       # rusted-xone-sim plugs the fake dongle into a kernel
 
 `src/lib.rs` lists the layers. Rules worth keeping:
@@ -79,6 +80,8 @@ Also useful: `/home/.rusted-xone/rusted-xone status`, and `help` for the rest. S
 - Make things expire unless renewed (gamepads, rumble) instead of relying on a final message.
 - A controller is identified by its address. The slot number in a frame is only a hint.
 - News that a controller is gone is a suspicion (`Client::lost_at`) until silence confirms it.
+- Use the types in `src/ids.rs` (`Mac`, `Slot`, `Key`) rather than bare bytes, so that mixing them
+  up does not compile and a key cannot be printed.
 - Packets come from the air: never trust a length, never panic, drop and log instead.
 - `Radio` order and delays come from drivers known to work. Change them only with evidence.
 - Do not repeat the handshake on an encrypted link: the two sides can end up with different keys.

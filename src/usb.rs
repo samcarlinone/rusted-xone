@@ -1,6 +1,6 @@
 //! Raw access to the dongle.
 
-use crate::recorder::{Level, Recorder};
+use crate::recorder::{Logger, Recorder};
 use nusb::transfer::{
     Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient, TransferError,
 };
@@ -54,7 +54,7 @@ pub trait Usb {
     fn control_in(&mut self, request: u8, value: u16, index: u16, len: u16) -> Result<Vec<u8>>;
     fn control_out(&mut self, request: u8, value: u16, index: u16, data: &[u8]) -> Result<()>;
     /// Queue a bulk write. Failures may only surface on a later call.
-    fn bulk_out(&mut self, data: &[u8]) -> Result<()>;
+    fn bulk_out(&mut self, data: Vec<u8>) -> Result<()>;
     /// Wait for every queued write to finish.
     fn flush(&mut self) -> Result<()>;
     fn sleep(&mut self, d: Duration);
@@ -67,52 +67,65 @@ pub struct NusbDongle {
     out_stalled_since: Option<Instant>,
     stop: Arc<AtomicBool>,
     readers: Vec<JoinHandle<()>>,
-    rec: Recorder,
+    log: Logger,
 }
 
-fn convert(e: TransferError) -> Error {
-    match e {
-        TransferError::Disconnected => Error::Gone,
-        TransferError::Cancelled => Error::Timeout("USB transfer"),
-        e => Error::Usb(e.to_string()),
+impl From<TransferError> for Error {
+    fn from(e: TransferError) -> Self {
+        match e {
+            TransferError::Disconnected => Self::Gone,
+            TransferError::Cancelled => Self::Timeout("USB transfer"),
+            e => Self::Usb(e.to_string()),
+        }
+    }
+}
+
+impl From<nusb::Error> for Error {
+    fn from(e: nusb::Error) -> Self {
+        match e.kind() {
+            nusb::ErrorKind::Disconnected => Self::Gone,
+            _ => Self::Usb(e.to_string()),
+        }
     }
 }
 
 impl NusbDongle {
     pub fn open(info: &DeviceInfo, rec: Recorder) -> Result<Self> {
-        let usb = |e: nusb::Error| match e.kind() {
-            nusb::ErrorKind::Disconnected => Error::Gone,
-            _ => Error::Usb(e.to_string()),
-        };
-        let device = info.open().wait().map_err(usb)?;
-        let iface = device.detach_and_claim_interface(0).wait().map_err(usb)?;
-        let out = iface.endpoint::<Bulk, Out>(EP_OUT).map_err(usb)?;
+        let device = info.open().wait()?;
+        let iface = device.detach_and_claim_interface(0).wait()?;
+        let out = iface.endpoint::<Bulk, Out>(EP_OUT)?;
         Ok(Self {
             iface,
             out,
             out_stalled_since: None,
             stop: Arc::new(AtomicBool::new(false)),
             readers: Vec::new(),
-            rec,
+            log: rec.logger("usb"),
         })
     }
 
-    /// Start background readers. `on_data` gets every message, `on_error` a fatal failure.
-    pub fn start_readers<D, F>(&mut self, on_data: D, on_error: F) -> Result<()>
+    /// Start background readers. `sink` gets every message with the endpoint it came from, or a
+    /// failure that ends the reader.
+    pub fn start_readers<S>(&mut self, sink: S) -> Result<()>
     where
-        D: Fn(u8, Vec<u8>) + Send + Clone + 'static,
-        F: Fn(Error) + Send + Clone + 'static,
+        S: Fn(Result<(u8, Vec<u8>)>) + Send + Clone + 'static,
     {
-        for (addr, len) in [(EP_IN_CMD, 2048usize), (EP_IN_WLAN, 0x8400)] {
-            let ep = self
-                .iface
-                .endpoint::<Bulk, In>(addr)
-                .map_err(|e| Error::Usb(e.to_string()))?;
-            let stop = self.stop.clone();
-            let (on_data, on_error, rec) = (on_data.clone(), on_error.clone(), self.rec.clone());
+        for (addr, len) in [(EP_IN_CMD, 2048), (EP_IN_WLAN, 0x8400)] {
+            let reader = Reader {
+                ep: self.iface.endpoint::<Bulk, In>(addr)?,
+                addr,
+                len,
+                stop: self.stop.clone(),
+                log: self.log.clone(),
+            };
+            let sink = sink.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("usb-in-{addr:02x}"))
-                .spawn(move || read_loop(ep, addr, len, &stop, on_data, on_error, &rec))
+                .spawn(move || {
+                    if let Err(e) = reader.run(|data| sink(Ok((addr, data)))) {
+                        sink(Err(e));
+                    }
+                })
                 .map_err(|e| Error::Usb(format!("cannot start reader: {e}")))?;
             self.readers.push(handle);
         }
@@ -129,7 +142,7 @@ impl NusbDongle {
                 if e == TransferError::Stall {
                     let _ = self.out.clear_halt().wait();
                 }
-                return Err(convert(e));
+                return Err(e.into());
             }
         }
         if self.out.pending() == 0 {
@@ -152,14 +165,13 @@ impl NusbDongle {
         loop {
             match f() {
                 Ok(v) => return Ok(v),
-                Err(TransferError::Disconnected) => return Err(Error::Gone),
+                Err(e @ TransferError::Disconnected) => return Err(e.into()),
                 Err(e) if attempt < CONTROL_ATTEMPTS => {
-                    self.rec
-                        .log(Level::Warn, "usb", format!("{what} failed ({e}), retrying"));
+                    self.log.warn(format_args!("{what} failed ({e}), retrying"));
                     attempt += 1;
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(e) => return Err(convert(e)),
+                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -201,16 +213,16 @@ impl Usb for NusbDongle {
         })
     }
 
-    fn bulk_out(&mut self, data: &[u8]) -> Result<()> {
+    fn bulk_out(&mut self, data: Vec<u8>) -> Result<()> {
         self.reap()?;
-        self.out.submit(Buffer::from(data.to_vec()));
+        self.out.submit(Buffer::from(data));
         Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
         while self.out.pending() > 0 {
             match self.out.wait_next_complete(BULK_TIMEOUT) {
-                Some(done) => done.status.map_err(convert)?,
+                Some(done) => done.status?,
                 None => return Err(Error::Timeout("bulk write")),
             }
         }
@@ -232,67 +244,71 @@ impl Drop for NusbDongle {
     }
 }
 
-fn read_loop(
-    mut ep: Endpoint<Bulk, In>,
+struct Reader {
+    ep: Endpoint<Bulk, In>,
     addr: u8,
     len: usize,
-    stop: &AtomicBool,
-    on_data: impl Fn(u8, Vec<u8>),
-    on_error: impl Fn(Error),
-    rec: &Recorder,
-) {
-    for _ in 0..IN_TRANSFERS {
-        let buf = ep.allocate(len);
-        ep.submit(buf);
-    }
-    let mut errors = 0;
-    while !stop.load(Ordering::Relaxed) {
-        let Some(done) = ep.wait_next_complete(Duration::from_millis(100)) else {
-            continue;
-        };
-        match done.status {
-            Ok(()) => {
-                errors = 0;
-                let n = done.actual_len.min(done.buffer.len());
-                if n > 0 {
-                    on_data(addr, done.buffer[..n].to_vec());
-                }
-            }
-            Err(TransferError::Disconnected) => {
-                on_error(Error::Gone);
-                return;
-            }
-            Err(e) => {
-                errors += 1;
-                rec.log(
-                    Level::Warn,
-                    "usb",
-                    format!("read on ep {addr:02x} failed ({e}), {errors} in a row"),
-                );
-                if errors >= MAX_IN_ERRORS {
-                    on_error(convert(e));
-                    return;
-                }
-                if e == TransferError::Stall {
-                    // The halt can only be cleared once nothing is queued.
-                    ep.cancel_all();
-                    while ep.pending() > 0
-                        && ep.wait_next_complete(Duration::from_secs(1)).is_some()
-                    {
-                    }
-                    let _ = ep.clear_halt().wait();
-                    while ep.pending() < IN_TRANSFERS - 1 {
-                        let buf = ep.allocate(len);
-                        ep.submit(buf);
+    stop: Arc<AtomicBool>,
+    log: Logger,
+}
+
+impl Reader {
+    /// Read until told to stop or until reading keeps failing.
+    fn run(mut self, on_data: impl Fn(Vec<u8>)) -> Result<()> {
+        self.fill_queue(IN_TRANSFERS);
+        let mut errors = 0;
+        while !self.stop.load(Ordering::Relaxed) {
+            let Some(done) = self.ep.wait_next_complete(Duration::from_millis(100)) else {
+                continue;
+            };
+            match done.status {
+                Ok(()) => {
+                    errors = 0;
+                    let n = done.actual_len.min(done.buffer.len());
+                    if n > 0 {
+                        on_data(done.buffer[..n].to_vec());
                     }
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                Err(e @ TransferError::Disconnected) => return Err(e.into()),
+                Err(e) => {
+                    errors += 1;
+                    self.log.warn(format_args!(
+                        "read on ep {:02x} failed ({e}), {errors} in a row",
+                        self.addr
+                    ));
+                    if errors >= MAX_IN_ERRORS {
+                        return Err(e.into());
+                    }
+                    if e == TransferError::Stall {
+                        self.clear_stall();
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
+            let mut buf = done.buffer;
+            buf.clear();
+            buf.set_requested_len(self.len);
+            self.ep.submit(buf);
         }
-        let mut buf = done.buffer;
-        buf.clear();
-        buf.set_requested_len(len);
-        ep.submit(buf);
+        self.ep.cancel_all();
+        Ok(())
     }
-    ep.cancel_all();
+
+    fn fill_queue(&mut self, transfers: usize) {
+        while self.ep.pending() < transfers {
+            let buf = self.ep.allocate(self.len);
+            self.ep.submit(buf);
+        }
+    }
+
+    fn clear_stall(&mut self) {
+        // The halt can only be cleared once nothing is queued.
+        self.ep.cancel_all();
+        while self.ep.pending() > 0
+            && (self.ep.wait_next_complete(Duration::from_secs(1))).is_some()
+        {}
+        let _ = self.ep.clear_halt().wait();
+        // The caller queues one more.
+        self.fill_queue(IN_TRANSFERS - 1);
+    }
 }

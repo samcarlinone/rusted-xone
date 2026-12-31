@@ -1,20 +1,23 @@
 //! Tests of the whole stack below USB, against the simulator in virtual time.
 
 use crate::config::Config;
+use crate::ids::{Mac, Slot};
+use crate::packet::{Describe, Header, Part};
 use crate::pad::{self, Output, PadFactory, PadState, VirtualPad};
+use crate::pads::Pads;
 use crate::radio::{Boot, Radio};
 use crate::recorder::{Level, Recorder, hex, unhex};
-use crate::session::{Pads, SEC, Session};
+use crate::replay;
+use crate::session::Session;
 use crate::sim::{Controller, Dongle, Faults, Phase, SimUsb, firmware_image};
+use crate::time::{MSEC, SEC};
 use crate::usb::{EP_IN_CMD, EP_IN_WLAN, Error, Result};
-use crate::wlan::{self, Mac, Message};
-use crate::{gip, replay};
+use crate::wlan::{self, Message};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-const A: Mac = [0x7e, 0xed, 0x80, 1, 2, 3];
-const B: Mac = [0x7e, 0xed, 0x80, 9, 9, 9];
-const MSEC: u64 = 1000;
+const A: Mac = Mac([0x7e, 0xed, 0x80, 1, 2, 3]);
+const B: Mac = Mac([0x7e, 0xed, 0x80, 9, 9, 9]);
 
 #[derive(Default)]
 struct PadLog {
@@ -29,13 +32,13 @@ struct Factory(Log);
 struct FakePad(Mac, Log);
 
 impl PadFactory for Factory {
-    fn create(&mut self, mac: &Mac) -> std::io::Result<Box<dyn VirtualPad>> {
+    fn create(&mut self, mac: Mac) -> std::io::Result<Box<dyn VirtualPad>> {
         let mut l = self.0.borrow_mut();
-        let e = l.entry(*mac).or_default();
+        let e = l.entry(mac).or_default();
         assert!(!e.alive, "two gamepads for one controller");
         e.alive = true;
         e.created += 1;
-        Ok(Box::new(FakePad(*mac, self.0.clone())))
+        Ok(Box::new(FakePad(mac, self.0.clone())))
     }
 }
 impl VirtualPad for FakePad {
@@ -158,16 +161,16 @@ impl World {
     fn phase(&self, i: usize) -> Phase {
         self.usb.dongle.borrow().controllers[i].phase
     }
-    fn alive(&self, m: &Mac) -> bool {
-        self.log.borrow().get(m).is_some_and(|p| p.alive)
+    fn alive(&self, m: Mac) -> bool {
+        self.log.borrow().get(&m).is_some_and(|p| p.alive)
     }
-    fn created(&self, m: &Mac) -> u32 {
-        self.log.borrow().get(m).map_or(0, |p| p.created)
+    fn created(&self, m: Mac) -> u32 {
+        self.log.borrow().get(&m).map_or(0, |p| p.created)
     }
     /// Latest input report.
-    fn input(&self, m: &Mac) -> Vec<u8> {
+    fn input(&self, m: Mac) -> Vec<u8> {
         let l = self.log.borrow();
-        l.get(m)
+        l.get(&m)
             .and_then(|p| p.reports.iter().rev().find(|r| r[0] == 1).cloned())
             .unwrap_or_default()
     }
@@ -183,7 +186,7 @@ impl World {
         self.pad(i, Controller::turn_on);
         self.until("controller", 10 * SEC, |w| w.ready(i));
     }
-    fn rumble(&mut self, m: &Mac, level: [u8; 4]) {
+    fn rumble(&mut self, m: Mac, level: [u8; 4]) {
         let now = self.now();
         let o = Output::Rumble {
             motors: 0x0f,
@@ -229,9 +232,9 @@ fn known_controllers_connect_with_both_handshakes() {
         w.on(0);
         w.pad(0, |c| c.input = buttons(1 << 4));
         w.run(100 * MSEC);
-        assert_eq!(w.input(&A)[14], 1, "A button");
+        assert_eq!(w.input(A)[14], 1, "A button");
         assert_eq!(w.usb.dongle.borrow().led, Some(1));
-        assert_eq!(w.created(&A), 1);
+        assert_eq!(w.created(A), 1);
         assert_eq!(w.usb.dongle.borrow().controllers[0].led, Some(20));
         w.no_violations();
     }
@@ -286,7 +289,7 @@ fn pairing_finds_a_controller_that_hears_only_one_channel() {
 fn several_controllers_at_once() {
     let mut w = World::new(
         (0..8)
-            .map(|i| Controller::new([2, 0, 0, 0, 0, i], 1 + i % 2, true))
+            .map(|i| Controller::new(Mac([2, 0, 0, 0, 0, i]), 1 + i % 2, true))
             .collect(),
     );
     for i in 0..8 {
@@ -302,7 +305,7 @@ fn several_controllers_at_once() {
     w.run(100 * MSEC);
     for i in 0..8u8 {
         let want = [1, 2, 8, 16][usize::from(i % 4)];
-        assert_eq!(w.input(&[2, 0, 0, 0, 0, i])[14], want);
+        assert_eq!(w.input(Mac([2, 0, 0, 0, 0, i]))[14], want);
     }
     w.no_violations();
 }
@@ -314,7 +317,7 @@ fn rumble_reaches_all_four_motors_and_stops() {
     let mut w = known(1);
     w.on(0);
     w.pad(0, |c| c.rumbles.clear());
-    w.rumble(&A, [10, 20, 30, 40]);
+    w.rumble(A, [10, 20, 30, 40]);
     w.run(50 * MSEC);
     w.pad(0, |c| {
         assert_eq!(c.rumbles.last().unwrap()[1..6], [0x0f, 10, 20, 30, 40])
@@ -322,7 +325,7 @@ fn rumble_reaches_all_four_motors_and_stops() {
     // A burst is thinned out, but the last value always arrives.
     w.pad(0, |c| c.rumbles.clear());
     for i in 0..100 {
-        w.rumble(&A, [i, 0, 0, 0]);
+        w.rumble(A, [i, 0, 0, 0]);
     }
     w.run(50 * MSEC);
     w.pad(0, |c| {
@@ -330,7 +333,7 @@ fn rumble_reaches_all_four_motors_and_stops() {
         assert_eq!(c.rumbles.last().unwrap()[2], 99);
         c.rumbles.clear();
     });
-    w.rumble(&A, [0; 4]);
+    w.rumble(A, [0; 4]);
     w.run(300 * MSEC);
     w.pad(0, |c| assert_eq!(c.rumbles.len(), 2, "stop is sent twice"));
 }
@@ -360,13 +363,13 @@ fn short_dropout_keeps_the_gamepad_and_releases_buttons() {
     w.pad(0, Controller::vanish);
     w.usb.dongle.borrow_mut().report_lost(1);
     w.run(100 * MSEC);
-    assert!(w.alive(&A));
-    assert_eq!(w.input(&A)[14], 0, "buttons released");
+    assert!(w.alive(A));
+    assert_eq!(w.input(A)[14], 0, "buttons released");
     w.run(2 * SEC);
     w.on(0);
     w.run(10 * SEC);
-    assert!(w.alive(&A));
-    assert_eq!(w.created(&A), 1, "games must not notice");
+    assert!(w.alive(A));
+    assert_eq!(w.created(A), 1, "games must not notice");
     w.no_violations();
 }
 
@@ -377,9 +380,9 @@ fn long_dropout_removes_the_gamepad() {
     w.pad(0, Controller::vanish);
     w.usb.dongle.borrow_mut().report_lost(1);
     w.run(6 * SEC);
-    assert!(!w.alive(&A));
+    assert!(!w.alive(A));
     w.on(0);
-    assert_eq!(w.created(&A), 2);
+    assert_eq!(w.created(A), 2);
 }
 
 #[test]
@@ -391,7 +394,7 @@ fn controller_that_restarts_without_notice_reconnects() {
     w.until("second connection", 10 * SEC, |w| {
         w.usb.dongle.borrow().controllers[0].handshakes == 2 && w.ready(0)
     });
-    assert_eq!(w.created(&A), 1);
+    assert_eq!(w.created(A), 1);
     assert_eq!(w.session.as_ref().unwrap().connected(), 1);
     w.no_violations();
 }
@@ -416,7 +419,7 @@ fn silent_microsoft_controller_is_used_anyway() {
     w.pad(0, |c| c.mute = true);
     w.pad(0, Controller::turn_on);
     w.until("fallback", 20 * SEC, |w| {
-        w.phase(0) == Phase::Running && w.alive(&A)
+        w.phase(0) == Phase::Running && w.alive(A)
     });
 }
 
@@ -429,7 +432,7 @@ fn holding(version: u8) -> World {
     w.run(2 * SEC);
     w.pad(0, |c| c.input = buttons(0x10));
     w.run(100 * MSEC);
-    assert_eq!(w.input(&A)[14], 1);
+    assert_eq!(w.input(A)[14], 1);
     w
 }
 
@@ -441,9 +444,9 @@ fn connected(w: &World) -> usize {
 fn works(w: &mut World) {
     assert_eq!(connected(w), 1);
     w.pad(0, |c| c.input = buttons(0x20));
-    w.rumble(&A, [1, 2, 3, 4]);
+    w.rumble(A, [1, 2, 3, 4]);
     w.run(100 * MSEC);
-    assert_eq!(w.input(&A)[14], 2);
+    assert_eq!(w.input(A)[14], 2);
     w.pad(0, |c| {
         assert_eq!(c.rumbles.last().unwrap()[2..6], [1, 2, 3, 4])
     });
@@ -459,9 +462,9 @@ fn air(w: &World, slot: u8, from: Mac, kind: u8, payload: &[u8]) -> Vec<u8> {
     f[..4].copy_from_slice(&(u32::from(data) << 14).to_le_bytes());
     f[4..8].copy_from_slice(&(len << 16 | u32::from(slot)).to_le_bytes());
     f.extend([kind, u8::from(data), 0, 0]);
-    f.extend(us);
-    f.extend(from);
-    f.extend(us);
+    f.extend(*us);
+    f.extend(*from);
+    f.extend(*us);
     f.resize(32 + if data { 28 } else { 24 }, 0);
     f.extend(payload);
     wlan::frame_message(0, &f)
@@ -480,7 +483,7 @@ fn false_report_of_a_lost_controller_does_no_harm() {
         w.usb.dongle.borrow_mut().report_lost(1);
         w.run(60 * SEC);
         works(&mut w);
-        assert_eq!(w.created(&A), 1);
+        assert_eq!(w.created(A), 1);
     }
 }
 
@@ -493,7 +496,7 @@ fn late_report_of_a_lost_controller_spares_its_new_connection() {
         w.usb.dongle.borrow_mut().report_lost(1);
         w.run(60 * SEC);
         works(&mut w);
-        assert_eq!(w.created(&A), 1);
+        assert_eq!(w.created(A), 1);
     }
 }
 
@@ -503,9 +506,9 @@ fn controller_that_left_unnoticed_is_missed() {
     w.pad(0, Controller::vanish);
     w.run(6 * SEC);
     assert_eq!(connected(&w), 0);
-    assert_eq!(w.input(&A)[14], 0, "buttons released");
+    assert_eq!(w.input(A)[14], 0, "buttons released");
     w.run(12 * SEC);
-    assert!(!w.alive(&A));
+    assert!(!w.alive(A));
     assert_eq!(w.session.as_ref().unwrap().slots_used(), 0);
     assert_eq!(w.usb.dongle.borrow().led, Some(2));
 }
@@ -532,14 +535,14 @@ fn silence_alone_does_not_disconnect_a_controller_that_never_answers_pings() {
     w.on(0);
     w.run(600 * SEC);
     works(&mut w);
-    assert_eq!(w.created(&A), 1);
+    assert_eq!(w.created(A), 1);
 }
 
 #[test]
 fn idle_controller_stays_connected_and_keeps_its_buttons() {
     let mut w = holding(1);
     w.run(600 * SEC);
-    assert_eq!(w.input(&A)[14], 1);
+    assert_eq!(w.input(A)[14], 1);
     works(&mut w);
 }
 
@@ -549,7 +552,7 @@ fn goodbye_without_a_disconnect_is_enough() {
     w.pad(0, Controller::vanish);
     inject(&w, air(&w, 1, A, 0x88, &[3, 0x20, 9, 4, 0, 0, 0, 0]));
     w.run(SEC);
-    assert_eq!((connected(&w), w.alive(&A)), (0, false));
+    assert_eq!((connected(&w), w.alive(A)), (0, false));
     assert_eq!(w.session.as_ref().unwrap().slots_used(), 0);
 }
 
@@ -562,12 +565,12 @@ fn frames_belong_to_their_sender_whatever_the_slot_says() {
     inject(&w, air(&w, 1, B, 0x88, &press));
     inject(&w, air(&w, 1, B, 0xa0, &[8, 0]));
     w.run(100 * MSEC);
-    assert_eq!(w.input(&A)[14], 1);
-    assert!(!w.alive(&B));
+    assert_eq!(w.input(A)[14], 1);
+    assert!(!w.alive(B));
     // Our controller's data with a wrong one.
     inject(&w, air(&w, 7, A, 0x88, &press));
     w.run(20 * MSEC);
-    assert_eq!(w.input(&A)[14], 8);
+    assert_eq!(w.input(A)[14], 8);
     works(&mut w);
 }
 
@@ -587,7 +590,7 @@ fn lost_rumble_commands_make_up_for_themselves() {
     let mut w = holding(2);
     let deaf = |w: &mut World, level| {
         w.usb.dongle.borrow_mut().faults.drop = 1.0;
-        w.rumble(&A, level);
+        w.rumble(A, level);
         w.run(300 * MSEC);
         w.usb.dongle.borrow_mut().faults.drop = 0.0;
     };
@@ -623,7 +626,7 @@ fn rumble_ends_on_time_and_survives_a_reconnect() {
         timing: [30, 0, 0],
     };
     w.pad(0, |c| c.rumbles.clear());
-    w.pads.request(&A, &short, now);
+    w.pads.request(A, &short, now);
     w.run(200 * MSEC);
     w.pad(0, |c| {
         assert_eq!((c.rumbles.len(), c.rumbles[0][6]), (1, 30))
@@ -631,7 +634,7 @@ fn rumble_ends_on_time_and_survives_a_reconnect() {
     w.run(200 * MSEC);
     w.pad(0, |c| assert_eq!(c.rumbles.last().unwrap()[2..6], [0; 4]));
 
-    w.rumble(&A, [0, 0, 70, 70]);
+    w.rumble(A, [0, 0, 70, 70]);
     w.run(50 * MSEC);
     w.pad(0, |c| {
         c.turn_on();
@@ -672,8 +675,8 @@ fn gamepad_that_breaks_is_replaced_with_the_same_contents() {
     w.log.borrow_mut().get_mut(&A).unwrap().broken = true;
     w.pad(0, |c| c.input = buttons(0x30));
     w.run(100 * MSEC);
-    assert_eq!(w.created(&A), 2);
-    assert_eq!(w.input(&A)[14], 3);
+    assert_eq!(w.created(A), 2);
+    assert_eq!(w.input(A)[14], 3);
 }
 
 #[test]
@@ -685,7 +688,7 @@ fn radio_setup_that_got_lost_is_repeated() {
     let us = d.mac();
     assert_eq!(
         d.bytes(0xc000 + 64, 8),
-        wlan::beacon(&us, d.channel, false)[64..72]
+        wlan::beacon(us, d.channel, false)[64..72]
     );
 }
 
@@ -710,7 +713,7 @@ fn dongle_restart_reconnects_and_keeps_gamepads() {
     w.session = None;
     w.boot(Boot::Normal).unwrap();
     w.until("reconnect", 10 * SEC, |w| w.ready(0));
-    assert_eq!(w.created(&A), 1);
+    assert_eq!(w.created(A), 1);
     let d = w.usb.dongle.borrow();
     assert_eq!((d.uploads, d.restarts), (1, 2));
 }
@@ -833,7 +836,7 @@ fn connects_and_works_on_a_bad_radio_link() {
             unencrypted += u64::from(!w.ready(0));
             w.pad(0, |c| c.input = buttons(0x10));
             w.run(SEC);
-            assert_eq!(w.input(&A)[14], 1, "seed {seed}");
+            assert_eq!(w.input(A)[14], 1, "seed {seed}");
         }
     }
     assert!(
@@ -872,8 +875,8 @@ fn garbage_never_panics_or_stops_the_driver() {
             m[8..12].copy_from_slice(&((len << 16) | (1 + round % 3)).to_le_bytes());
             m[36] = 0x88;
             m[37] = 1;
-            m[40..46].copy_from_slice(&us);
-            m[46..52].copy_from_slice(&A);
+            m[40..46].copy_from_slice(&*us);
+            m[46..52].copy_from_slice(&*A);
             m[62] = [1, 2, 3, 4, 6, 7, 0x20][round as usize % 7];
         }
         w.usb.dongle.borrow_mut().inject(
@@ -904,40 +907,83 @@ fn garbage_never_panics_or_stops_the_driver() {
 
 #[test]
 fn neighbours_are_ignored() {
-    let us = [0x62, 0x45, 0xbd, 1, 2, 3];
+    let us = Mac([0x62, 0x45, 0xbd, 1, 2, 3]);
     let mut f = vec![0u8; 4 + 32];
     f[8..12].copy_from_slice(&(24u32 << 16).to_le_bytes());
     f.extend([0x00, 0, 0, 0]);
     f.extend([1, 1, 1, 1, 1, 1]);
-    f.extend(A);
+    f.extend(*A);
     f.extend([0; 8]);
     f.extend([0; 4]);
-    assert!(matches!(wlan::parse(&f, &us), Message::Ignored(_)));
-    f[40..46].copy_from_slice(&us);
-    assert_eq!(wlan::parse(&f, &us), Message::Associate(A));
+    assert!(matches!(wlan::parse(&f, us), Message::Ignored(_)));
+    f[40..46].copy_from_slice(&*us);
+    assert_eq!(wlan::parse(&f, us), Message::Associate(A));
     f[46] = 0xff;
-    assert!(matches!(wlan::parse(&f, &us), Message::Malformed(_)));
+    assert!(matches!(wlan::parse(&f, us), Message::Malformed(_)));
 }
 
 #[test]
 fn gip_headers_round_trip() {
-    for length in [0, 1, 58, 127, 128, 1000] {
-        for offset in [0, 1, 127, 128, 300, 20_000] {
-            for options in [0x20u8, 0xa0, 0xf0] {
-                let offset = if options & 0x80 != 0 { offset } else { 0 };
-                let h = gip::Header {
-                    command: 6,
-                    options,
-                    sequence: 9,
+    let sizes = [0, 1, 58, 127, 128, 300, 20_000];
+    let first = sizes.map(|total| Part::First { total });
+    let more = sizes.map(|at| Part::More { at });
+    for part in [Part::Whole].into_iter().chain(first).chain(more) {
+        for length in sizes {
+            for bits in 0..8 {
+                let h = Header {
+                    accessory: if bits & 1 != 0 { 3 } else { 0 },
+                    wants_ack: bits & 2 != 0,
+                    internal: bits & 4 != 0,
+                    part,
                     length,
-                    offset,
+                    ..Header::internal(6, 9)
                 };
                 let e = h.encode();
                 assert_eq!(e.len() % 2, 0);
-                assert_eq!(gip::Header::decode(&e), Some((h, e.len())));
+                assert_eq!(Header::decode(&e), Some((h, e.len())));
             }
         }
     }
+}
+
+#[test]
+fn packets_are_explained() {
+    let first = Header {
+        part: Part::First { total: 200 },
+        wants_ack: true,
+        ..Header::internal(6, 7)
+    };
+    let mut frame = first.packet(&[1, 2]);
+    frame.extend(Header::internal(1, 8).packet(&[0; 9]));
+    let known = "gip auth(06) seq=7 len=2 chunk total=200 ack-wanted; gip ack(01) seq=8 len=9";
+    assert_eq!(Describe(&frame).to_string(), known);
+    frame.pop();
+    assert_eq!(Describe(&frame).to_string(), format!("{known}; truncated"));
+    let all_bits = [6, 0, 1, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(Describe(&all_bits).to_string(), "bad header");
+}
+
+#[test]
+fn small_types() {
+    assert_eq!(A.to_string(), "7e:ed:80:01:02:03");
+    assert_eq!("7e:ed:80:01:02:03".parse(), Ok(A));
+    for bad in [
+        "",
+        "7e:ed:80:01:02",
+        "7e:ed:80:01:02:03:04",
+        "7e:ed:80:01:02:3",
+        "zz:ed:80:01:02:03",
+    ] {
+        assert_eq!(bad.parse::<Mac>(), Err(()));
+    }
+    assert_eq!((Slot::from_wcid(0), Slot::from_wcid(17)), (None, None));
+    for slot in Slot::all() {
+        assert_eq!(Slot::from_wcid(slot.wcid()), Some(slot));
+        assert_eq!(slot.index() + 1, slot.wcid());
+    }
+    assert_eq!(Slot::all().count(), Slot::COUNT);
+    let key = crate::gip::Event::SessionKey(crate::ids::Key([0xab; 16]));
+    assert_eq!(format!("{key:?}"), "SessionKey(Key(secret))");
 }
 
 #[test]
