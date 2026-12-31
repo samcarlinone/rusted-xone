@@ -85,7 +85,10 @@ pub enum Message<'a> {
     Disassociate(Mac),
     PairRequest(Mac),
     EnableEncryption(Mac),
-    Data { from: Mac, gip: &'a [u8] },
+    Data {
+        from: Mac,
+        gip: &'a [u8],
+    },
     /// Valid, but nothing we act on.
     Ignored(&'static str),
     Malformed(&'static str),
@@ -161,7 +164,10 @@ fn parse_wlan<'a>(body: &'a [u8], us: &Mac) -> Message<'a> {
         return Message::Malformed("bad sender address");
     }
     match fc & 0xfc {
-        0x88 => Message::Data { from: addr, gip: payload },
+        0x88 => Message::Data {
+            from: addr,
+            gip: payload,
+        },
         0x00 => Message::Associate(addr),
         0xa0 => Message::Disassociate(addr),
         0x70 => match payload {

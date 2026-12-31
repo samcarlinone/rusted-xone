@@ -118,8 +118,21 @@ impl Header {
         };
         let mut pos = 3;
         let length = get_varint(data, &mut pos)?;
-        let offset = if options & OPT_CHUNK != 0 { get_varint(data, &mut pos)? } else { 0 };
-        Some((Self { command, options, sequence, length, offset }, pos))
+        let offset = if options & OPT_CHUNK != 0 {
+            get_varint(data, &mut pos)?
+        } else {
+            0
+        };
+        Some((
+            Self {
+                command,
+                options,
+                sequence,
+                length,
+                offset,
+            },
+            pos,
+        ))
     }
 }
 
@@ -145,9 +158,16 @@ pub fn describe(data: &[u8]) -> String {
             CMD_INPUT => "input",
             _ => "?",
         };
-        let mut s = format!("gip {name}({:02x}) seq={} len={}", h.command, h.sequence, h.length);
+        let mut s = format!(
+            "gip {name}({:02x}) seq={} len={}",
+            h.command, h.sequence, h.length
+        );
         if h.options & OPT_CHUNK != 0 {
-            let what = if h.options & OPT_CHUNK_START != 0 { "total" } else { "at" };
+            let what = if h.options & OPT_CHUNK_START != 0 {
+                "total"
+            } else {
+                "at"
+            };
             s.push_str(&format!(" chunk {what}={}", h.offset));
         }
         if h.options & OPT_ACK != 0 {
@@ -194,11 +214,17 @@ pub enum Event {
 /// leaving a phase cannot leave anything behind.
 enum Phase {
     /// Waiting for the controller to identify itself.
-    Greeting { asked: u64, attempts: u32 },
+    Greeting {
+        asked: u64,
+        attempts: u32,
+    },
     Handshake(Box<Handshake>),
     /// The key is known on both sides, but the controller has not asked to use it yet. Until
     /// then, "handshake complete" is repeated `left` more times.
-    Confirming { again: u64, left: u32 },
+    Confirming {
+        again: u64,
+        left: u32,
+    },
     Encrypted,
     /// The handshake never worked out. Controllers can be used without it.
     Plain,
@@ -217,7 +243,11 @@ enum Sending {
     Message(Outgoing),
     /// Nobody acknowledges the end marker of a long message, and without it the controller
     /// never looks at the message. So repeat it `left` more times.
-    EndMarker { header: Header, again: u64, left: u32 },
+    EndMarker {
+        header: Header,
+        again: u64,
+        left: u32,
+    },
 }
 
 struct Incoming {
@@ -248,20 +278,43 @@ impl Outgoing {
             offset: 0,
         };
         if total <= MAX_PAYLOAD {
-            return vec![(Header { options: OPT_INTERNAL | OPT_ACK, length: total, ..base }, self.data.clone())];
+            return vec![(
+                Header {
+                    options: OPT_INTERNAL | OPT_ACK,
+                    length: total,
+                    ..base
+                },
+                self.data.clone(),
+            )];
         }
         if self.acked == 0 {
             // The first chunk announces the total length and must be acknowledged alone.
             let options = base.options | OPT_CHUNK_START | OPT_ACK;
-            let h = Header { options, length: MAX_PAYLOAD, offset: total, ..base };
+            let h = Header {
+                options,
+                length: MAX_PAYLOAD,
+                offset: total,
+                ..base
+            };
             return vec![(h, self.data[..MAX_PAYLOAD].to_vec())];
         }
-        let chunks: Vec<_> = self.data[self.acked..].chunks(MAX_PAYLOAD).take(CHUNK_BURST).collect();
+        let chunks: Vec<_> = self.data[self.acked..]
+            .chunks(MAX_PAYLOAD)
+            .take(CHUNK_BURST)
+            .collect();
         let mut offset = self.acked;
         let mut packets = Vec::new();
         for (i, c) in chunks.iter().enumerate() {
             let ack = if i + 1 == chunks.len() { OPT_ACK } else { 0 };
-            packets.push((Header { options: base.options | ack, length: c.len(), offset, ..base }, c.to_vec()));
+            packets.push((
+                Header {
+                    options: base.options | ack,
+                    length: c.len(),
+                    offset,
+                    ..base
+                },
+                c.to_vec(),
+            ));
             offset += c.len();
         }
         packets
@@ -315,8 +368,18 @@ impl Link {
             name,
             rec,
             // The controller normally speaks first. If not, `tick` asks after a while.
-            phase: Phase::Greeting { asked: now + SEC, attempts: 0 },
-            life: Life { heard: now, spoke: false, answers: false, next_ping: now, unanswered: 0, pings: 0 },
+            phase: Phase::Greeting {
+                asked: now + SEC,
+                attempts: 0,
+            },
+            life: Life {
+                heard: now,
+                spoke: false,
+                answers: false,
+                next_ping: now,
+                unanswered: 0,
+                pings: 0,
+            },
             sequence: 0,
             led,
             incoming: None,
@@ -329,7 +392,8 @@ impl Link {
     }
 
     fn log(&self, level: Level, msg: impl AsRef<str>) {
-        self.rec.log(level, "gip", format!("{}: {}", self.name, msg.as_ref()));
+        self.rec
+            .log(level, "gip", format!("{}: {}", self.name, msg.as_ref()));
     }
 
     /// Whether it has sent anything since it connected.
@@ -367,14 +431,30 @@ impl Link {
 
     fn simple(&mut self, command: u8, options: u8, payload: &[u8]) {
         let sequence = self.next_sequence();
-        self.put(Header { command, options, sequence, length: payload.len(), offset: 0 }, payload);
+        self.put(
+            Header {
+                command,
+                options,
+                sequence,
+                length: payload.len(),
+                offset: 0,
+            },
+            payload,
+        );
     }
 
     /// Send a message of any size that the controller must acknowledge.
     fn message(&mut self, command: u8, data: Vec<u8>, now: u64) {
         let sequence = self.next_sequence();
         if let Phase::Handshake(h) = &mut self.phase {
-            let o = Outgoing { command, sequence, data, acked: 0, last_activity: now, attempts: 1 };
+            let o = Outgoing {
+                command,
+                sequence,
+                data,
+                acked: 0,
+                last_activity: now,
+                attempts: 1,
+            };
             let packets = o.packets();
             h.sending = Sending::Message(o);
             self.put_all(packets);
@@ -412,9 +492,13 @@ impl Link {
         self.life.unanswered = 0;
         let mut rest = frame;
         while rest.len() > 3 {
-            let parsed = Header::decode(rest).and_then(|(h, n)| Some((h, rest.get(n..n + h.length)?, n)));
+            let parsed =
+                Header::decode(rest).and_then(|(h, n)| Some((h, rest.get(n..n + h.length)?, n)));
             let Some((h, payload, n)) = parsed else {
-                self.log(Level::Warn, format!("dropped malformed packet {}", hex(rest)));
+                self.log(
+                    Level::Warn,
+                    format!("dropped malformed packet {}", hex(rest)),
+                );
                 return;
             };
             self.packet(h, payload, now);
@@ -427,7 +511,10 @@ impl Link {
             // Headset or chatpad. Unsupported: be polite and otherwise ignore it.
             if !self.accessory_seen {
                 self.accessory_seen = true;
-                self.log(Level::Info, "accessory attached to controller (not supported)");
+                self.log(
+                    Level::Info,
+                    "accessory attached to controller (not supported)",
+                );
             }
             if h.options & OPT_ACK != 0 && h.options & OPT_CHUNK == 0 {
                 self.acknowledge(&h, payload.len(), 0);
@@ -447,21 +534,34 @@ impl Link {
     fn chunk(&mut self, h: Header, payload: &[u8], now: u64) {
         let offset = if h.options & OPT_CHUNK_START != 0 {
             if h.offset > MAX_MESSAGE || h.offset < payload.len() {
-                self.log(Level::Warn, format!("dropped message with bad length {}", h.offset));
+                self.log(
+                    Level::Warn,
+                    format!("dropped message with bad length {}", h.offset),
+                );
                 return;
             }
             let repeated = self.incoming.as_ref().is_some_and(|i| {
-                i.header.sequence == h.sequence && i.header.command == h.command && i.data.len() == h.offset
+                i.header.sequence == h.sequence
+                    && i.header.command == h.command
+                    && i.data.len() == h.offset
             });
             if !repeated {
-                self.incoming =
-                    Some(Incoming { header: h, data: vec![0; h.offset], received: 0, complete_at: None });
+                self.incoming = Some(Incoming {
+                    header: h,
+                    data: vec![0; h.offset],
+                    received: 0,
+                    complete_at: None,
+                });
             }
             0
         } else {
             h.offset
         };
-        let Some(inc) = self.incoming.as_mut().filter(|i| i.header.command == h.command) else {
+        let Some(inc) = self
+            .incoming
+            .as_mut()
+            .filter(|i| i.header.command == h.command)
+        else {
             // Controllers repeat the end marker, and may repeat chunks of a finished message
             // when our acknowledgement got lost.
             if !payload.is_empty() && h.options & OPT_ACK != 0 {
@@ -475,14 +575,20 @@ impl Link {
                 self.finish_incoming(now);
             } else {
                 let received = inc.received;
-                self.log(Level::Warn, format!("message ended early, {received} of {total} bytes"));
+                self.log(
+                    Level::Warn,
+                    format!("message ended early, {received} of {total} bytes"),
+                );
                 self.incoming = None;
             }
             return;
         }
         let end = offset + payload.len();
         if end > total {
-            self.log(Level::Warn, format!("chunk past the end ({end} of {total})"));
+            self.log(
+                Level::Warn,
+                format!("chunk past the end ({end} of {total})"),
+            );
             return;
         }
         let gap = offset > inc.received;
@@ -498,7 +604,10 @@ impl Link {
         // Reporting only what arrived in order makes the controller resend the rest.
         if h.options & OPT_ACK != 0 || received == total || gap {
             if gap {
-                self.log(Level::Debug, format!("missing chunk, have {received}, got {offset}"));
+                self.log(
+                    Level::Debug,
+                    format!("missing chunk, have {received}, got {offset}"),
+                );
             }
             self.acknowledge(&h, received, total - received);
         }
@@ -551,7 +660,10 @@ impl Link {
     }
 
     fn announced(&mut self, p: &[u8], now: u64) {
-        let word = |i: usize| p.get(i..i + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        let word = |i: usize| {
+            p.get(i..i + 2)
+                .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
+        };
         self.vendor = word(8);
         self.log(
             Level::Info,
@@ -579,7 +691,10 @@ impl Link {
     }
 
     fn ask_identity(&mut self, attempts: u32, now: u64) {
-        self.phase = Phase::Greeting { asked: now, attempts: attempts + 1 };
+        self.phase = Phase::Greeting {
+            asked: now,
+            attempts: attempts + 1,
+        };
         self.simple(CMD_IDENTIFY, OPT_INTERNAL, &[]);
     }
 
@@ -642,7 +757,11 @@ impl Link {
                 length: 0,
                 offset: received,
             };
-            h.sending = Sending::EndMarker { header, again: now + CHUNK_RETRY, left: 3 };
+            h.sending = Sending::EndMarker {
+                header,
+                again: now + CHUNK_RETRY,
+                left: 3,
+            };
             self.put(header, &[]);
         }
     }
@@ -652,8 +771,12 @@ impl Link {
     fn start_auth(&mut self, attempt: u32, now: u64) {
         let mut auth = Auth::new();
         let step = auth.start();
-        self.phase =
-            Phase::Handshake(Box::new(Handshake { auth, sending: Sending::Nothing, progress: now, attempt }));
+        self.phase = Phase::Handshake(Box::new(Handshake {
+            auth,
+            sending: Sending::Nothing,
+            progress: now,
+            attempt,
+        }));
         self.auth_step(step, now);
     }
 
@@ -663,7 +786,10 @@ impl Link {
             Step::Send(p) => self.message(CMD_AUTH, p, now),
             Step::Done(key) => {
                 self.log(Level::Info, "handshake complete");
-                self.phase = Phase::Confirming { again: now + SEC, left: 5 };
+                self.phase = Phase::Confirming {
+                    again: now + SEC,
+                    left: 5,
+                };
                 self.simple(CMD_AUTH, OPT_INTERNAL, &[1, 0]);
                 self.events.push(Event::SessionKey(key));
             }
@@ -704,10 +830,21 @@ impl Link {
             // A lost "stop" would leave them running until the last command expires.
             changed.then_some(now + RUMBLE_STOP_REPEAT)
         };
-        self.motors = Some(Motors { level, at: now, again });
-        let duration = until.saturating_sub(now).div_ceil(RUMBLE_UNIT).clamp(1, 255) as u8;
+        self.motors = Some(Motors {
+            level,
+            at: now,
+            again,
+        });
+        let duration = until
+            .saturating_sub(now)
+            .div_ceil(RUMBLE_UNIT)
+            .clamp(1, 255) as u8;
         let [lt, rt, strong, weak] = level;
-        self.simple(CMD_RUMBLE, 0, &[0, 0x0f, lt, rt, strong, weak, duration, 0, 0]);
+        self.simple(
+            CMD_RUMBLE,
+            0,
+            &[0, 0x0f, lt, rt, strong, weak, duration, 0, 0],
+        );
     }
 
     /// When `drive_motors` has something to send if the motors should do `level`.
@@ -732,7 +869,11 @@ impl Link {
 
     /// `suspected`: whether we need to know if the controller is still there.
     pub fn tick(&mut self, suspected: bool, now: u64) {
-        if self.incoming.as_ref().is_some_and(|i| i.complete_at.is_some_and(|t| now >= t)) {
+        if self
+            .incoming
+            .as_ref()
+            .is_some_and(|i| i.complete_at.is_some_and(|t| now >= t))
+        {
             self.finish_incoming(now);
         }
         match &mut self.phase {
@@ -753,12 +894,18 @@ impl Link {
             return;
         }
         if attempts < IDENTIFY_ATTEMPTS {
-            self.log(Level::Debug, format!("asking for identity (attempt {})", attempts + 1));
+            self.log(
+                Level::Debug,
+                format!("asking for identity (attempt {})", attempts + 1),
+            );
             self.incoming = None;
             self.ask_identity(attempts, now);
         } else if self.vendor == 0x045e {
             // It is there and it is Microsoft's: the details are not essential.
-            self.log(Level::Warn, "controller did not describe itself, assuming a gamepad");
+            self.log(
+                Level::Warn,
+                "controller did not describe itself, assuming a gamepad",
+            );
             self.make_ready(now);
         } else {
             self.events.push(Event::Unresponsive);
@@ -773,11 +920,17 @@ impl Link {
         // Back off: 3, 6, 6... seconds.
         if now >= h.progress + (AUTH_STALL * u64::from(attempt)).min(AUTH_STALL_MAX) {
             if attempt < AUTH_ATTEMPTS {
-                self.log(Level::Warn, format!("handshake stalled, restarting (attempt {})", attempt + 1));
+                self.log(
+                    Level::Warn,
+                    format!("handshake stalled, restarting (attempt {})", attempt + 1),
+                );
                 self.incoming = None;
                 self.start_auth(attempt + 1, now);
             } else {
-                self.log(Level::Error, "handshake keeps failing, continuing without encryption");
+                self.log(
+                    Level::Error,
+                    "handshake keeps failing, continuing without encryption",
+                );
                 self.phase = Phase::Plain;
             }
             return;
@@ -785,14 +938,24 @@ impl Link {
         let mut gave_up = false;
         let packets = match &mut h.sending {
             Sending::Message(o)
-                if now >= o.last_activity + if o.data.len() <= MAX_PAYLOAD { SHORT_RETRY } else { CHUNK_RETRY } =>
+                if now
+                    >= o.last_activity
+                        + if o.data.len() <= MAX_PAYLOAD {
+                            SHORT_RETRY
+                        } else {
+                            CHUNK_RETRY
+                        } =>
             {
                 o.last_activity = now;
                 o.attempts += 1;
                 gave_up = o.attempts > CHUNK_ATTEMPTS;
                 if gave_up { Vec::new() } else { o.packets() }
             }
-            Sending::EndMarker { header, again, left } if *left > 0 && now >= *again => {
+            Sending::EndMarker {
+                header,
+                again,
+                left,
+            } if *left > 0 && now >= *again => {
                 *again = now + CHUNK_RETRY;
                 *left -= 1;
                 vec![(*header, Vec::new())]
@@ -845,7 +1008,10 @@ fn device_classes(p: &[u8]) -> Vec<String> {
     let Some(body) = p.get(16..) else {
         return out;
     };
-    let word = |i: usize| body.get(i..i + 2).map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+    let word = |i: usize| {
+        body.get(i..i + 2)
+            .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
+    };
     let Some(mut pos) = word(10).filter(|o| *o != 0) else {
         return out;
     };

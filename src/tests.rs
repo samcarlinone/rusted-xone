@@ -75,8 +75,19 @@ impl World {
     fn with(controllers: Vec<Controller>, cfg: Config, seed: u64) -> Self {
         let rec = Recorder::new(None);
         let log = Log::default();
-        let pads = Pads::new(Box::new(Factory(log.clone())), cfg.grace_seconds, rec.clone());
-        let mut w = Self { usb: SimUsb::new(Dongle::new(controllers, seed)), session: None, pads, log, rec, cfg };
+        let pads = Pads::new(
+            Box::new(Factory(log.clone())),
+            cfg.grace_seconds,
+            rec.clone(),
+        );
+        let mut w = Self {
+            usb: SimUsb::new(Dongle::new(controllers, seed)),
+            session: None,
+            pads,
+            log,
+            rec,
+            cfg,
+        };
         w.boot(Boot::Normal).unwrap();
         w
     }
@@ -111,7 +122,9 @@ impl World {
         self.usb.dongle.borrow_mut().advance(now);
         let s = self.session.as_mut().expect("no session");
         loop {
-            let Some((ep, m)) = self.usb.dongle.borrow_mut().take() else { break };
+            let Some((ep, m)) = self.usb.dongle.borrow_mut().take() else {
+                break;
+            };
             s.usb_data(ep, &m, &mut self.pads, now)?;
         }
         s.tick(&mut self.pads, now)?;
@@ -130,7 +143,10 @@ impl World {
         let end = self.now() + limit;
         while !done(self) {
             if self.now() >= end {
-                panic!("timed out waiting for {what}\n{}", tail(&self.rec.dump(), 60));
+                panic!(
+                    "timed out waiting for {what}\n{}",
+                    tail(&self.rec.dump(), 60)
+                );
             }
             self.step().unwrap();
         }
@@ -151,7 +167,9 @@ impl World {
     /// Latest input report.
     fn input(&self, m: &Mac) -> Vec<u8> {
         let l = self.log.borrow();
-        l.get(m).and_then(|p| p.reports.iter().rev().find(|r| r[0] == 1).cloned()).unwrap_or_default()
+        l.get(m)
+            .and_then(|p| p.reports.iter().rev().find(|r| r[0] == 1).cloned())
+            .unwrap_or_default()
     }
     fn ready(&self, i: usize) -> bool {
         let d = self.usb.dongle.borrow();
@@ -167,14 +185,27 @@ impl World {
     }
     fn rumble(&mut self, m: &Mac, level: [u8; 4]) {
         let now = self.now();
-        let o = Output::Rumble { motors: 0x0f, level, timing: [0xff, 0, 0xeb] };
+        let o = Output::Rumble {
+            motors: 0x0f,
+            level,
+            timing: [0xff, 0, 0xeb],
+        };
         self.pads.request(m, &o, now);
     }
 }
 
 fn tail(s: &str, n: usize) -> String {
     let l: Vec<_> = s.lines().collect();
-    let l: Vec<_> = l.into_iter().filter(|l| !l.contains("gip input") && !l.contains("alformed") && !l.contains(" . ") && !l.contains("dropped frame") && !l.contains("gip status")).collect();
+    let l: Vec<_> = l
+        .into_iter()
+        .filter(|l| {
+            !l.contains("gip input")
+                && !l.contains("alformed")
+                && !l.contains(" . ")
+                && !l.contains("dropped frame")
+                && !l.contains("gip status")
+        })
+        .collect();
     l[l.len().saturating_sub(n)..].join("\n")
 }
 
@@ -213,9 +244,14 @@ fn button_pairs_a_new_controller() {
     w.run(5 * SEC);
     assert_eq!(w.phase(0), Phase::Searching, "must not pair unasked");
     w.usb.dongle.borrow_mut().press_button();
-    w.until("pairing light", SEC, |w| w.usb.dongle.borrow().led == Some(0));
+    w.until("pairing light", SEC, |w| {
+        w.usb.dongle.borrow().led == Some(0)
+    });
     w.until("pairing", 10 * SEC, |w| w.ready(0));
-    assert!(!w.usb.dongle.borrow().advertises_pairing(), "pairing closes after success");
+    assert!(
+        !w.usb.dongle.borrow().advertises_pairing(),
+        "pairing closes after success"
+    );
     w.no_violations();
 }
 
@@ -248,7 +284,11 @@ fn pairing_finds_a_controller_that_hears_only_one_channel() {
 
 #[test]
 fn several_controllers_at_once() {
-    let mut w = World::new((0..8).map(|i| Controller::new([2, 0, 0, 0, 0, i], 1 + i % 2, true)).collect());
+    let mut w = World::new(
+        (0..8)
+            .map(|i| Controller::new([2, 0, 0, 0, 0, i], 1 + i % 2, true))
+            .collect(),
+    );
     for i in 0..8 {
         w.pad(i, |c| {
             c.input_interval = 8 * MSEC;
@@ -276,7 +316,9 @@ fn rumble_reaches_all_four_motors_and_stops() {
     w.pad(0, |c| c.rumbles.clear());
     w.rumble(&A, [10, 20, 30, 40]);
     w.run(50 * MSEC);
-    w.pad(0, |c| assert_eq!(c.rumbles.last().unwrap()[1..6], [0x0f, 10, 20, 30, 40]));
+    w.pad(0, |c| {
+        assert_eq!(c.rumbles.last().unwrap()[1..6], [0x0f, 10, 20, 30, 40])
+    });
     // A burst is thinned out, but the last value always arrives.
     w.pad(0, |c| c.rumbles.clear());
     for i in 0..100 {
@@ -299,7 +341,12 @@ fn battery_is_reported() {
     w.pad(0, |c| c.battery = 0x89);
     w.on(0);
     w.run(SEC);
-    assert!(w.log.borrow()[&A].reports.iter().any(|r| r == &[4, 0x89, 40]));
+    assert!(
+        w.log.borrow()[&A]
+            .reports
+            .iter()
+            .any(|r| r == &[4, 0x89, 40])
+    );
 }
 
 // ---- losing and regaining ------------------------------------------------------------
@@ -341,7 +388,9 @@ fn controller_that_restarts_without_notice_reconnects() {
     w.on(0);
     // The dongle never noticed that it went away.
     w.pad(0, Controller::turn_on);
-    w.until("second connection", 10 * SEC, |w| w.usb.dongle.borrow().controllers[0].handshakes == 2 && w.ready(0));
+    w.until("second connection", 10 * SEC, |w| {
+        w.usb.dongle.borrow().controllers[0].handshakes == 2 && w.ready(0)
+    });
     assert_eq!(w.created(&A), 1);
     assert_eq!(w.session.as_ref().unwrap().connected(), 1);
     w.no_violations();
@@ -349,7 +398,10 @@ fn controller_that_restarts_without_notice_reconnects() {
 
 #[test]
 fn power_off_command_turns_controllers_off() {
-    let mut w = World::new(vec![Controller::new(A, 1, true), Controller::new(B, 2, true)]);
+    let mut w = World::new(vec![
+        Controller::new(A, 1, true),
+        Controller::new(B, 2, true),
+    ]);
     w.on(0);
     w.on(1);
     w.session.as_mut().unwrap().power_off_all().unwrap();
@@ -363,7 +415,9 @@ fn silent_microsoft_controller_is_used_anyway() {
     let mut w = known(1);
     w.pad(0, |c| c.mute = true);
     w.pad(0, Controller::turn_on);
-    w.until("fallback", 20 * SEC, |w| w.phase(0) == Phase::Running && w.alive(&A));
+    w.until("fallback", 20 * SEC, |w| {
+        w.phase(0) == Phase::Running && w.alive(&A)
+    });
 }
 
 // ---- wrong, late and missing news ------------------------------------------------------
@@ -390,7 +444,9 @@ fn works(w: &mut World) {
     w.rumble(&A, [1, 2, 3, 4]);
     w.run(100 * MSEC);
     assert_eq!(w.input(&A)[14], 2);
-    w.pad(0, |c| assert_eq!(c.rumbles.last().unwrap()[2..6], [1, 2, 3, 4]));
+    w.pad(0, |c| {
+        assert_eq!(c.rumbles.last().unwrap()[2..6], [1, 2, 3, 4])
+    });
     w.no_violations();
 }
 
@@ -537,13 +593,18 @@ fn lost_rumble_commands_make_up_for_themselves() {
     };
     deaf(&mut w, [0, 0, 50, 50]);
     w.run(1100 * MSEC);
-    w.pad(0, |c| assert_eq!(c.rumbles.last().unwrap()[2..6], [0, 0, 50, 50]));
+    w.pad(0, |c| {
+        assert_eq!(c.rumbles.last().unwrap()[2..6], [0, 0, 50, 50])
+    });
     // While it lasts it is renewed in time, and no command lasts long by itself.
     w.pad(0, |c| c.rumbles.clear());
     w.run(10 * SEC);
     w.pad(0, |c| {
         assert!((9..=11).contains(&c.rumbles.len()), "{}", c.rumbles.len());
-        assert!(c.rumbles.iter().all(|r| r[7..] == [0, 0]), "no pause, no repeats");
+        assert!(
+            c.rumbles.iter().all(|r| r[7..] == [0, 0]),
+            "no pause, no repeats"
+        );
     });
     // If every "stop" gets lost, nothing keeps the motors running.
     w.pad(0, |c| c.rumbles.clear());
@@ -556,11 +617,17 @@ fn lost_rumble_commands_make_up_for_themselves() {
 fn rumble_ends_on_time_and_survives_a_reconnect() {
     let mut w = holding(2);
     let now = w.now();
-    let short = Output::Rumble { motors: 0x0f, level: [0, 0, 9, 9], timing: [30, 0, 0] };
+    let short = Output::Rumble {
+        motors: 0x0f,
+        level: [0, 0, 9, 9],
+        timing: [30, 0, 0],
+    };
     w.pad(0, |c| c.rumbles.clear());
     w.pads.request(&A, &short, now);
     w.run(200 * MSEC);
-    w.pad(0, |c| assert_eq!((c.rumbles.len(), c.rumbles[0][6]), (1, 30)));
+    w.pad(0, |c| {
+        assert_eq!((c.rumbles.len(), c.rumbles[0][6]), (1, 30))
+    });
     w.run(200 * MSEC);
     w.pad(0, |c| assert_eq!(c.rumbles.last().unwrap()[2..6], [0; 4]));
 
@@ -572,14 +639,23 @@ fn rumble_ends_on_time_and_survives_a_reconnect() {
     });
     w.until("reconnect", 10 * SEC, |w| w.ready(0));
     w.run(SEC);
-    w.pad(0, |c| assert_eq!(c.rumbles.last().unwrap()[2..6], [0, 0, 70, 70]));
+    w.pad(0, |c| {
+        assert_eq!(c.rumbles.last().unwrap()[2..6], [0, 0, 70, 70])
+    });
 }
 
 #[test]
 fn rumble_requests_over_time() {
     let mut r = pad::Rumble::default();
     let ask = |r: &mut pad::Rumble, motors, timing, now| {
-        r.request(&Output::Rumble { motors, level: [10, 20, 30, 200], timing }, now);
+        r.request(
+            &Output::Rumble {
+                motors,
+                level: [10, 20, 30, 200],
+                timing,
+            },
+            now,
+        );
     };
     ask(&mut r, 0b0001, [10, 20, 1], 0);
     assert_eq!(r.at(0), ([0, 0, 0, 100], 100 * MSEC));
@@ -607,7 +683,10 @@ fn radio_setup_that_got_lost_is_repeated() {
     w.run(6 * SEC);
     let d = w.usb.dongle.borrow();
     let us = d.mac();
-    assert_eq!(d.bytes(0xc000 + 64, 8), wlan::beacon(&us, d.channel, false)[64..72]);
+    assert_eq!(
+        d.bytes(0xc000 + 64, 8),
+        wlan::beacon(&us, d.channel, false)[64..72]
+    );
 }
 
 #[test]
@@ -641,7 +720,10 @@ fn hung_firmware_is_noticed_and_reloaded() {
     let mut w = known(2);
     w.on(0);
     w.usb.dongle.borrow_mut().hung = true;
-    w.usb.dongle.borrow_mut().control_out(0x06, 0, 0x1004, &[0; 4]);
+    w.usb
+        .dongle
+        .borrow_mut()
+        .control_out(0x06, 0, 0x1004, &[0; 4]);
     let end = w.now() + 30 * SEC;
     let e = loop {
         assert!(w.now() < end, "hang not noticed");
@@ -662,9 +744,15 @@ fn one_bad_health_reading_is_tolerated() {
     let mut w = known(2);
     w.on(0);
     w.run(6 * SEC);
-    w.usb.dongle.borrow_mut().control_out(0x06, 0, 0x1004, &[0; 4]);
+    w.usb
+        .dongle
+        .borrow_mut()
+        .control_out(0x06, 0, 0x1004, &[0; 4]);
     w.run(5 * SEC);
-    w.usb.dongle.borrow_mut().control_out(0x06, 0, 0x1004, &[0x0c, 0, 0, 0]);
+    w.usb
+        .dongle
+        .borrow_mut()
+        .control_out(0x06, 0, 0x1004, &[0x0c, 0, 0, 0]);
     w.run(30 * SEC);
 }
 
@@ -697,7 +785,9 @@ fn startup_survives_an_error_at_any_point() {
         }
         assert!(first.is_err(), "error {n} was swallowed");
         w.session = None;
-        w.boot(Boot::Normal).unwrap_or_else(|e| panic!("restart after error {n}: {e}\n{}", tail(&w.rec.dump(), 30)));
+        w.boot(Boot::Normal).unwrap_or_else(|e| {
+            panic!("restart after error {n}: {e}\n{}", tail(&w.rec.dump(), 30))
+        });
         w.on(0);
         n += 7;
     }
@@ -721,8 +811,17 @@ fn connects_and_works_on_a_bad_radio_link() {
     let mut unencrypted = 0;
     for seed in 1..=seeds() {
         for v in [1, 2] {
-            let mut w = World::with(vec![Controller::new(A, v, true)], Config::default(), seed * 7919);
-            w.usb.dongle.borrow_mut().faults = Faults { drop: 0.1, duplicate: 0.1, corrupt: 0.0, truncate: 0.02 };
+            let mut w = World::with(
+                vec![Controller::new(A, v, true)],
+                Config::default(),
+                seed * 7919,
+            );
+            w.usb.dongle.borrow_mut().faults = Faults {
+                drop: 0.1,
+                duplicate: 0.1,
+                corrupt: 0.0,
+                truncate: 0.02,
+            };
             w.pad(0, |c| c.input_interval = 8 * MSEC);
             w.pad(0, Controller::turn_on);
             w.until("controller", 90 * SEC, |w| w.phase(0) == Phase::Running);
@@ -737,13 +836,25 @@ fn connects_and_works_on_a_bad_radio_link() {
             assert_eq!(w.input(&A)[14], 1, "seed {seed}");
         }
     }
-    assert!(unencrypted * 100 <= seeds(), "{unencrypted} runs without encryption");
+    assert!(
+        unencrypted * 100 <= seeds(),
+        "{unencrypted} runs without encryption"
+    );
 }
 
 #[test]
 fn garbage_never_panics_or_stops_the_driver() {
-    let mut w = World::with(vec![Controller::new(A, 1, true), Controller::new(B, 2, true)], Config::default(), 42);
-    w.usb.dongle.borrow_mut().faults = Faults { drop: 0.02, duplicate: 0.05, corrupt: 0.2, truncate: 0.1 };
+    let mut w = World::with(
+        vec![Controller::new(A, 1, true), Controller::new(B, 2, true)],
+        Config::default(),
+        42,
+    );
+    w.usb.dongle.borrow_mut().faults = Faults {
+        drop: 0.02,
+        duplicate: 0.05,
+        corrupt: 0.2,
+        truncate: 0.1,
+    };
     let mut rng = crate::sim::Rng(99);
     for i in 0..2 {
         w.pad(i, |c| {
@@ -765,7 +876,14 @@ fn garbage_never_panics_or_stops_the_driver() {
             m[46..52].copy_from_slice(&A);
             m[62] = [1, 2, 3, 4, 6, 7, 0x20][round as usize % 7];
         }
-        w.usb.dongle.borrow_mut().inject(if round % 3 == 0 { EP_IN_CMD } else { EP_IN_WLAN }, m);
+        w.usb.dongle.borrow_mut().inject(
+            if round % 3 == 0 {
+                EP_IN_CMD
+            } else {
+                EP_IN_WLAN
+            },
+            m,
+        );
         // Only a reported crash may end a session, and garbage can look like one.
         if let Err(e) = w.step() {
             assert!(matches!(e, Error::Unhealthy(_)), "{e}");
@@ -807,7 +925,13 @@ fn gip_headers_round_trip() {
         for offset in [0, 1, 127, 128, 300, 20_000] {
             for options in [0x20u8, 0xa0, 0xf0] {
                 let offset = if options & 0x80 != 0 { offset } else { 0 };
-                let h = gip::Header { command: 6, options, sequence: 9, length, offset };
+                let h = gip::Header {
+                    command: 6,
+                    options,
+                    sequence: 9,
+                    length,
+                    offset,
+                };
                 let e = h.encode();
                 assert_eq!(e.len() % 2, 0);
                 assert_eq!(gip::Header::decode(&e), Some((h, e.len())));
@@ -820,7 +944,10 @@ fn gip_headers_round_trip() {
 fn gamepad_report_layout() {
     let mut s = PadState::default();
     let r = s.report();
-    assert_eq!(r[..13], [1, 0, 0x80, 0xff, 0x7f, 0, 0x80, 0xff, 0x7f, 0, 0, 0, 0]);
+    assert_eq!(
+        r[..13],
+        [1, 0, 0x80, 0xff, 0x7f, 0, 0x80, 0xff, 0x7f, 0, 0, 0, 0]
+    );
     let mut i = [0u8; 14];
     i[2..4].copy_from_slice(&1023u16.to_le_bytes());
     i[6..8].copy_from_slice(&i16::MIN.to_le_bytes());
@@ -832,7 +959,22 @@ fn gamepad_report_layout() {
     assert_eq!(r[9..11], [0xff, 3]);
     assert_eq!(r[14..16], [0, 0x10], "guide");
     // Up, up-right, right, ... clockwise from 1. Opposite directions cancel out.
-    for (bits, hat) in [(1, 1), (9, 2), (8, 3), (10, 4), (2, 5), (6, 6), (4, 7), (5, 8), (0, 0), (3, 0), (12, 0), (15, 0), (13, 1), (11, 3)] {
+    for (bits, hat) in [
+        (1, 1),
+        (9, 2),
+        (8, 3),
+        (10, 4),
+        (2, 5),
+        (6, 6),
+        (4, 7),
+        (5, 8),
+        (0, 0),
+        (3, 0),
+        (12, 0),
+        (15, 0),
+        (13, 1),
+        (11, 3),
+    ] {
         s.set_input(buttons(bits << 8));
         assert_eq!(s.report()[13], hat, "d-pad bits {bits:04b}");
     }
@@ -840,7 +982,9 @@ fn gamepad_report_layout() {
 
 #[test]
 fn config_tolerates_mistakes() {
-    let (c, bad) = Config::parse("# hi\nwake = no\ngrace_seconds=7 # x\nnonsense\nled_brightness = 99\nwake = maybe\n");
+    let (c, bad) = Config::parse(
+        "# hi\nwake = no\ngrace_seconds=7 # x\nnonsense\nled_brightness = 99\nwake = maybe\n",
+    );
     assert!(!c.wake);
     assert_eq!((c.grace_seconds, c.led_brightness), (7, 20));
     assert_eq!(bad.len(), 3);
@@ -856,7 +1000,10 @@ fn debug_file_hides_keys_and_can_be_replayed() {
     let key = w.usb.dongle.borrow().controllers[0].key.unwrap();
     assert!(!text.contains(&hex(&key)), "encryption key leaked");
     let out = replay::replay(&text).join("\n");
-    assert!(out.contains("controller 045e:02ea") && out.contains("identified as"), "{out}");
+    assert!(
+        out.contains("controller 045e:02ea") && out.contains("identified as"),
+        "{out}"
+    );
     assert!(out.contains("7e:ed:80:01:02:03: "), "{out}");
 }
 
@@ -876,5 +1023,8 @@ fn history_is_bounded_and_keeps_rare_events() {
 
 /// More seeds for a thorough run: `SEEDS=500 cargo test --release`.
 fn seeds() -> u64 {
-    std::env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12)
+    std::env::var("SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(12)
 }

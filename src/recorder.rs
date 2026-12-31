@@ -162,7 +162,10 @@ impl Recorder {
     pub fn dump(&self) -> String {
         let inner = self.lock();
         let mut out = String::with_capacity(inner.events.bytes + inner.noisy.bytes + 1024);
-        let (mut a, mut b) = (inner.events.lines.iter().peekable(), inner.noisy.lines.iter().peekable());
+        let (mut a, mut b) = (
+            inner.events.lines.iter().peekable(),
+            inner.noisy.lines.iter().peekable(),
+        );
         loop {
             let next = match (a.peek(), b.peek()) {
                 (Some(x), Some(y)) if x.0 < y.0 => a.next(),
@@ -185,7 +188,11 @@ impl Recorder {
 
     /// The messages collected since the last call.
     pub fn take_captured(&self) -> Vec<String> {
-        self.lock().capture.as_mut().map(std::mem::take).unwrap_or_default()
+        self.lock()
+            .capture
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 }
 
@@ -193,7 +200,11 @@ impl Inner {
     fn add(&mut self, line: String, noisy: bool) {
         self.seq += 1;
         if let Some(f) = &mut self.file {
-            let limit = if noisy { FILE_NOISY_LIMIT } else { FILE_HARD_LIMIT };
+            let limit = if noisy {
+                FILE_NOISY_LIMIT
+            } else {
+                FILE_HARD_LIMIT
+            };
             if self.file_bytes < limit {
                 self.file_bytes += line.len() as u64 + 1;
                 let _ = writeln!(f, "{line}");
@@ -228,5 +239,8 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
     if !s.is_ascii() || !s.len().is_multiple_of(2) {
         return None;
     }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }

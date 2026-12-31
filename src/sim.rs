@@ -217,7 +217,15 @@ impl Controller {
         self.reset(Phase::Off);
     }
 
-    fn packet(&mut self, out: &mut Vec<Vec<u8>>, command: u8, options: u8, seq: Option<u8>, offset: Option<usize>, payload: &[u8]) {
+    fn packet(
+        &mut self,
+        out: &mut Vec<Vec<u8>>,
+        command: u8,
+        options: u8,
+        seq: Option<u8>,
+        offset: Option<usize>,
+        payload: &[u8],
+    ) {
         let seq = seq.unwrap_or_else(|| {
             self.seq = self.seq % 255 + 1;
             self.seq
@@ -251,7 +259,13 @@ impl Controller {
             && let Some((command, data)) = self.queue.pop_front()
         {
             self.seq = self.seq % 255 + 1;
-            self.sending = Some(Sending { command, seq: self.seq, data, acked: 0, at: now });
+            self.sending = Some(Sending {
+                command,
+                seq: self.seq,
+                data,
+                acked: 0,
+                at: now,
+            });
             self.send_rest(out, now);
         }
     }
@@ -269,16 +283,27 @@ impl Controller {
         while pos < total {
             let end = (pos + 58).min(total);
             let ack = if end == total { 0x10 } else { 0 };
-            self.packet(out, command, 0xa0 | ack, Some(seq), Some(pos), &data[pos..end]);
+            self.packet(
+                out,
+                command,
+                0xa0 | ack,
+                Some(seq),
+                Some(pos),
+                &data[pos..end],
+            );
             pos = end;
         }
     }
 
     /// One GIP frame from the host.
     fn receive(&mut self, frame: &[u8], out: &mut Vec<Vec<u8>>, now: u64) {
-        let &[command, options, seq, ..] = frame else { return };
+        let &[command, options, seq, ..] = frame else {
+            return;
+        };
         let mut pos = 3;
-        let Some(len) = read_varint(frame, &mut pos) else { return };
+        let Some(len) = read_varint(frame, &mut pos) else {
+            return;
+        };
         let offset = if options & 0x80 != 0 {
             match read_varint(frame, &mut pos) {
                 Some(o) => o,
@@ -291,9 +316,21 @@ impl Controller {
         if pos % 2 != 0 {
             return;
         }
-        let Some(p) = frame.get(pos..pos + len) else { return };
+        let Some(p) = frame.get(pos..pos + len) else {
+            return;
+        };
         let ack = |me: &mut Self, out: &mut Vec<Vec<u8>>, got: usize, left: usize| {
-            let a = [0, command, 0x20, got as u8, (got >> 8) as u8, 0, 0, left as u8, (left >> 8) as u8];
+            let a = [
+                0,
+                command,
+                0x20,
+                got as u8,
+                (got >> 8) as u8,
+                0,
+                0,
+                left as u8,
+                (left >> 8) as u8,
+            ];
             me.packet(out, 1, 0x20, Some(seq), None, &a);
         };
         if options & 0x80 == 0 {
@@ -413,13 +450,17 @@ impl Controller {
             }
             return;
         }
-        let &[0, options, 0, command, hi, lo, ..] = p else { return };
+        let &[0, options, 0, command, hi, lo, ..] = p else {
+            return;
+        };
         let len = usize::from(hi) << 8 | usize::from(lo);
         if options & 0x02 != 0 {
             self.auth_reply(command, len, out, now);
             return;
         }
-        let Some(data) = p.get(6..6 + len) else { return };
+        let Some(data) = p.get(6..6 + len) else {
+            return;
+        };
         let body = &data[4..];
         self.last_auth = command;
         let mut ok = true;
@@ -465,7 +506,12 @@ impl Controller {
 
     fn finished(&self, label: &str) -> [u8; 32] {
         let mut f = [0; 32];
-        prf(&self.master, label, &Sha256::digest(&self.transcript), &mut f);
+        prf(
+            &self.master,
+            label,
+            &Sha256::digest(&self.transcript),
+            &mut f,
+        );
         f
     }
 
@@ -496,7 +542,12 @@ impl Controller {
             }
             CLIENT_FINISH | CLIENT_FINISH2 => {
                 let mut key = [0; 16];
-                prf(&self.master, "EXPORTER DAWN data channel session key for controller", &self.randoms(), &mut key);
+                prf(
+                    &self.master,
+                    "EXPORTER DAWN data channel session key for controller",
+                    &self.randoms(),
+                    &mut key,
+                );
                 self.key = Some(key);
                 self.finished("Device Finished").to_vec()
             }
@@ -519,7 +570,11 @@ impl Controller {
 
     /// Unprompted traffic.
     fn tick(&mut self, out: &mut Vec<Vec<u8>>, now: u64) {
-        if self.sending.as_ref().is_some_and(|s| now >= s.at + 400 * MS) {
+        if self
+            .sending
+            .as_ref()
+            .is_some_and(|s| now >= s.at + 400 * MS)
+        {
             self.send_rest(out, now);
         }
         if self.phase == Phase::Associated && now >= self.announce_at && self.sending.is_none() {
@@ -630,7 +685,9 @@ impl Dongle {
     }
 
     pub fn bytes(&self, a: u32, n: u32) -> Vec<u8> {
-        (a..a + n).map(|a| self.mem.get(&a).copied().unwrap_or(0)).collect()
+        (a..a + n)
+            .map(|a| self.mem.get(&a).copied().unwrap_or(0))
+            .collect()
     }
 
     pub fn mac(&self) -> Mac {
@@ -680,7 +737,8 @@ impl Dongle {
             return self.dev_mode(value);
         }
         let Ok(v) = <[u8; 4]>::try_from(data).map(u32::from_le_bytes) else {
-            self.violations.push(format!("register write of {} bytes", data.len()));
+            self.violations
+                .push(format!("register write of {} bytes", data.len()));
             return;
         };
         match (request, addr) {
@@ -699,7 +757,9 @@ impl Dongle {
             (0x46, _) => {
                 self.regs.insert(addr | CFG, v);
             }
-            _ => self.violations.push(format!("unknown request {request:02x}")),
+            _ => self
+                .violations
+                .push(format!("unknown request {request:02x}")),
         }
     }
 
@@ -748,13 +808,16 @@ impl Dongle {
                     }
                 }
             },
-            _ => self.violations.push(format!("unknown device mode {mode:02x}")),
+            _ => self
+                .violations
+                .push(format!("unknown device mode {mode:02x}")),
         }
     }
 
     pub fn bulk_out(&mut self, msg: &[u8]) {
         if msg.len() < 8 || !msg.len().is_multiple_of(4) {
-            self.violations.push(format!("bulk message of {} bytes", msg.len()));
+            self.violations
+                .push(format!("bulk message of {} bytes", msg.len()));
             return;
         }
         let info = u32::from_le_bytes(msg[..4].try_into().unwrap());
@@ -771,7 +834,8 @@ impl Dongle {
             };
             if at == self.loaded.len() && self.reg(FCE_LEN) as usize == body.len() << 16 {
                 self.loaded.extend(body);
-                self.regs.insert(FCE_LEN, 0xc000_0000 | (body.len() as u32) << 16);
+                self.regs
+                    .insert(FCE_LEN, 0xc000_0000 | (body.len() as u32) << 16);
             }
             return;
         }
@@ -783,12 +847,16 @@ impl Dongle {
         } else if info >> 27 & 7 == 0 {
             self.transmit(body);
         } else {
-            self.violations.push(format!("message to unknown port, info {info:08x}"));
+            self.violations
+                .push(format!("message to unknown port, info {info:08x}"));
         }
     }
 
     fn command(&mut self, cmd: u32, b: &[u8]) {
-        let word = |i: usize| b.get(i..i + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+        let word = |i: usize| {
+            b.get(i..i + 4)
+                .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+        };
         match cmd {
             // Controller data: slot info, then a transmit descriptor and a frame.
             0 => {
@@ -823,7 +891,8 @@ impl Dongle {
         let slot = self.slot(&to);
         let us = self.mac();
         if f[10..16] != us {
-            self.violations.push("frame sent from a foreign address".into());
+            self.violations
+                .push("frame sent from a foreign address".into());
         }
         let key = slot.map(|w| self.bytes(0x8000 + u32::from(w) * 32, 16));
         let copies = if self.rng.chance(self.faults.drop) {
@@ -834,7 +903,13 @@ impl Dongle {
             1
         };
         let now = self.now;
-        let Some(i) = self.controllers.iter().position(|c| c.mac == to && c.phase != Phase::Off) else { return };
+        let Some(i) = self
+            .controllers
+            .iter()
+            .position(|c| c.mac == to && c.phase != Phase::Off)
+        else {
+            return;
+        };
         for _ in 0..copies {
             let c = &mut self.controllers[i];
             let mut out = Vec::new();
@@ -859,7 +934,10 @@ impl Dongle {
                     if protected != c.encrypted {
                         // A lost confirmation leaves the two sides out of step for a moment.
                         if self.faults.drop == 0.0 {
-                            self.violations.push(format!("encrypted: frame {protected}, controller {}", c.encrypted));
+                            self.violations.push(format!(
+                                "encrypted: frame {protected}, controller {}",
+                                c.encrypted
+                            ));
                         }
                         return;
                     }
@@ -1015,7 +1093,11 @@ pub struct SimUsb {
 
 impl SimUsb {
     pub fn new(dongle: Dongle) -> Self {
-        Self { dongle: Rc::new(RefCell::new(dongle)), clock: Rc::default(), fail_after: Rc::default() }
+        Self {
+            dongle: Rc::new(RefCell::new(dongle)),
+            clock: Rc::default(),
+            fail_after: Rc::default(),
+        }
     }
 
     fn check(&self) -> Result<()> {
@@ -1040,11 +1122,16 @@ impl SimUsb {
 impl Usb for SimUsb {
     fn control_in(&mut self, request: u8, value: u16, index: u16, _: u16) -> Result<Vec<u8>> {
         self.check()?;
-        self.dongle.borrow_mut().control_in(request, value, index).ok_or_else(|| Error::Usb("stall".into()))
+        self.dongle
+            .borrow_mut()
+            .control_in(request, value, index)
+            .ok_or_else(|| Error::Usb("stall".into()))
     }
     fn control_out(&mut self, request: u8, value: u16, index: u16, data: &[u8]) -> Result<()> {
         self.check()?;
-        self.dongle.borrow_mut().control_out(request, value, index, data);
+        self.dongle
+            .borrow_mut()
+            .control_out(request, value, index, data);
         Ok(())
     }
     fn bulk_out(&mut self, data: &[u8]) -> Result<()> {

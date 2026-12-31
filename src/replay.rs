@@ -60,7 +60,10 @@ fn time(s: &str) -> Option<u64> {
     if b.len() != 6 {
         return None;
     }
-    a.parse::<u64>().ok()?.checked_mul(SEC)?.checked_add(b.parse().ok()?)
+    a.parse::<u64>()
+        .ok()?
+        .checked_mul(SEC)?
+        .checked_add(b.parse().ok()?)
 }
 
 fn mac(s: &str) -> Option<Mac> {
@@ -72,7 +75,11 @@ pub fn replay(text: &str) -> Vec<String> {
     let rec = Recorder::new(None);
     rec.start_capture();
     let counts = Counts::default();
-    let mut pads = Pads::new(Box::new(CountingPads(counts.clone())), Config::default().grace_seconds, rec.clone());
+    let mut pads = Pads::new(
+        Box::new(CountingPads(counts.clone())),
+        Config::default().grace_seconds,
+        rec.clone(),
+    );
     let new_session = |mac: Mac, now: u64| {
         let mut radio = Radio::new(NullUsb, rec.clone());
         radio.mac = mac;
@@ -84,11 +91,15 @@ pub fn replay(text: &str) -> Vec<String> {
 
     for line in text.lines() {
         let mut parts = line.splitn(3, ' ');
-        let (Some(now), Some(kind), Some(rest)) = (parts.next().and_then(time), parts.next(), parts.next()) else {
+        let (Some(now), Some(kind), Some(rest)) =
+            (parts.next().and_then(time), parts.next(), parts.next())
+        else {
             continue;
         };
         if kind == "I"
-            && let Some(m) = rest.split_once("dongle address ").and_then(|(_, a)| mac(a.trim()))
+            && let Some(m) = rest
+                .split_once("dongle address ")
+                .and_then(|(_, a)| mac(a.trim()))
         {
             pads.dongle_failed();
             session = Some(new_session(m, now));
@@ -106,13 +117,22 @@ pub fn replay(text: &str) -> Vec<String> {
         packets += 1;
         let s = session.get_or_insert_with(|| {
             // The start of the capture is gone, so take the address from the packet itself.
-            let guess = raw.get(40..46).and_then(|b| b.try_into().ok()).unwrap_or([0; 6]);
+            let guess = raw
+                .get(40..46)
+                .and_then(|b| b.try_into().ok())
+                .unwrap_or([0; 6]);
             new_session(guess, now)
         });
-        let result = s.tick(&mut pads, now).and_then(|()| s.usb_data(ep, &raw, &mut pads, now));
+        let result = s
+            .tick(&mut pads, now)
+            .and_then(|()| s.usb_data(ep, &raw, &mut pads, now));
         pads.tick(now);
         let stamp = format!("{}.{:06}", now / SEC, now % SEC);
-        out.extend(rec.take_captured().into_iter().map(|m| format!("{stamp} {m}")));
+        out.extend(
+            rec.take_captured()
+                .into_iter()
+                .map(|m| format!("{stamp} {m}")),
+        );
         if let Err(e) = result {
             out.push(format!("{stamp} E session ended: {e}"));
             pads.dongle_failed();

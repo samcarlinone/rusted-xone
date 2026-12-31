@@ -25,7 +25,9 @@ Used by the system service: run, suspend, resume
 
 /// The program is not on the search path on SteamOS, so show commands that can be copied.
 fn usage() -> String {
-    let me = std::env::args().next().unwrap_or_else(|| "rusted-xone".into());
+    let me = std::env::args()
+        .next()
+        .unwrap_or_else(|| "rusted-xone".into());
     USAGE.replace(" rusted-xone ", &format!(" {me} "))
 }
 
@@ -67,7 +69,9 @@ fn main() -> ExitCode {
 }
 
 fn ask(r: Request) -> Outcome {
-    let reply = control::ask(r).map_err(|e| format!("the driver is not running ({e})\ntry: systemctl status rusted-xone"))?;
+    let reply = control::ask(r).map_err(|e| {
+        format!("the driver is not running ({e})\ntry: systemctl status rusted-xone")
+    })?;
     print!("{reply}");
     Ok(())
 }
@@ -83,7 +87,11 @@ fn load_config(rec: &Recorder) -> Config {
 fn log_panics(rec: &Recorder) {
     let rec = rec.clone();
     std::panic::set_hook(Box::new(move |info| {
-        rec.log(Level::Error, "driver", format!("internal error, please report: {info}"));
+        rec.log(
+            Level::Error,
+            "driver",
+            format!("internal error, please report: {info}"),
+        );
     }));
 }
 
@@ -107,16 +115,24 @@ fn run() -> Outcome {
 }
 
 fn systemctl(verb: &str) -> bool {
-    Command::new("systemctl").args([verb, "--quiet", "rusted-xone.service"]).status().is_ok_and(|s| s.success())
+    Command::new("systemctl")
+        .args([verb, "--quiet", "rusted-xone.service"])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn need_root() -> Outcome {
-    if rustix::process::geteuid().is_root() { Ok(()) } else { Err("this needs root, run it with sudo".into()) }
+    if rustix::process::geteuid().is_root() {
+        Ok(())
+    } else {
+        Err("this needs root, run it with sudo".into())
+    }
 }
 
 fn create(path: Option<PathBuf>, kind: &str) -> Result<(PathBuf, std::fs::File), String> {
     let path = path.unwrap_or_else(|| report::default_path(kind));
-    let file = report::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    let file =
+        report::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     Ok((path, file))
 }
 
@@ -126,7 +142,10 @@ fn debug(path: Option<PathBuf>) -> Outcome {
     log_panics(&rec);
     let cfg = load_config(&rec);
     let (path, mut file) = create(path, "debug")?;
-    let write = |f: &mut std::fs::File, s: &str| f.write_all(s.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()));
+    let write = |f: &mut std::fs::File, s: &str| {
+        f.write_all(s.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    };
     write(&mut file, &report::header(&cfg))?;
     write(&mut file, "\n== LOG ==\n")?;
     rec.write_to(file.try_clone().map_err(|e| e.to_string())?);
@@ -135,7 +154,10 @@ fn debug(path: Option<PathBuf>) -> Outcome {
     if was_running && !systemctl("stop") {
         return Err("cannot stop the rusted-xone service".into());
     }
-    eprintln!("Recording to {}\nReproduce the problem, then press Ctrl+C.\n", path.display());
+    eprintln!(
+        "Recording to {}\nReproduce the problem, then press Ctrl+C.\n",
+        path.display()
+    );
     let result = drive(&rec, cfg);
     if was_running && !systemctl("start") {
         eprintln!("could not start the service again, try: sudo systemctl start rusted-xone");
@@ -148,7 +170,8 @@ fn debug(path: Option<PathBuf>) -> Outcome {
 fn save_report(path: Option<PathBuf>) -> Outcome {
     need_root()?;
     let (cfg, _) = Config::load(Path::new(CONFIG_PATH));
-    let history = control::ask(Request::Dump).unwrap_or_else(|e| format!("(the driver is not running: {e})\n"));
+    let history = control::ask(Request::Dump)
+        .unwrap_or_else(|e| format!("(the driver is not running: {e})\n"));
     let (path, mut file) = create(path, "report")?;
     let text = format!("{}\n== STATUS ==\n{history}", report::header(&cfg));
     file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;

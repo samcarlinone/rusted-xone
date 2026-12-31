@@ -46,7 +46,9 @@ impl Config {
             if line.is_empty() {
                 continue;
             }
-            let ok = line.split_once('=').is_some_and(|(k, v)| c.set(k.trim(), v.trim()));
+            let ok = line
+                .split_once('=')
+                .is_some_and(|(k, v)| c.set(k.trim(), v.trim()));
             if !ok {
                 bad.push(format!("line {}: ignored {line:?}", n + 1));
             }
@@ -80,7 +82,10 @@ impl Config {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), Vec::new()),
-            Err(e) => (Self::default(), vec![format!("cannot read {}: {e}", path.display())]),
+            Err(e) => (
+                Self::default(),
+                vec![format!("cannot read {}: {e}", path.display())],
+            ),
         }
     }
 }

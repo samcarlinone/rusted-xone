@@ -1,7 +1,9 @@
 //! Raw access to the dongle.
 
 use crate::recorder::{Level, Recorder};
-use nusb::transfer::{Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient, TransferError};
+use nusb::transfer::{
+    Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient, TransferError,
+};
 use nusb::{DeviceInfo, Endpoint, Interface, MaybeFuture};
 use std::fmt;
 use std::sync::Arc;
@@ -141,14 +143,19 @@ impl NusbDongle {
         Ok(())
     }
 
-    fn retry<T>(&self, what: &str, mut f: impl FnMut() -> std::result::Result<T, TransferError>) -> Result<T> {
+    fn retry<T>(
+        &self,
+        what: &str,
+        mut f: impl FnMut() -> std::result::Result<T, TransferError>,
+    ) -> Result<T> {
         let mut attempt = 1;
         loop {
             match f() {
                 Ok(v) => return Ok(v),
                 Err(TransferError::Disconnected) => return Err(Error::Gone),
                 Err(e) if attempt < CONTROL_ATTEMPTS => {
-                    self.rec.log(Level::Warn, "usb", format!("{what} failed ({e}), retrying"));
+                    self.rec
+                        .log(Level::Warn, "usb", format!("{what} failed ({e}), retrying"));
                     attempt += 1;
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -168,9 +175,14 @@ impl Usb for NusbDongle {
             index,
             length: len,
         };
-        let data = self.retry("control read", || self.iface.control_in(setup, CONTROL_TIMEOUT).wait())?;
+        let data = self.retry("control read", || {
+            self.iface.control_in(setup, CONTROL_TIMEOUT).wait()
+        })?;
         if data.len() != len as usize {
-            return Err(Error::Usb(format!("short control read: {} of {len} bytes", data.len())));
+            return Err(Error::Usb(format!(
+                "short control read: {} of {len} bytes",
+                data.len()
+            )));
         }
         Ok(data)
     }
@@ -184,7 +196,9 @@ impl Usb for NusbDongle {
             index,
             data,
         };
-        self.retry("control write", || self.iface.control_out(setup, CONTROL_TIMEOUT).wait())
+        self.retry("control write", || {
+            self.iface.control_out(setup, CONTROL_TIMEOUT).wait()
+        })
     }
 
     fn bulk_out(&mut self, data: &[u8]) -> Result<()> {
@@ -250,7 +264,11 @@ fn read_loop(
             }
             Err(e) => {
                 errors += 1;
-                rec.log(Level::Warn, "usb", format!("read on ep {addr:02x} failed ({e}), {errors} in a row"));
+                rec.log(
+                    Level::Warn,
+                    "usb",
+                    format!("read on ep {addr:02x} failed ({e}), {errors} in a row"),
+                );
                 if errors >= MAX_IN_ERRORS {
                     on_error(convert(e));
                     return;
@@ -258,7 +276,10 @@ fn read_loop(
                 if e == TransferError::Stall {
                     // The halt can only be cleared once nothing is queued.
                     ep.cancel_all();
-                    while ep.pending() > 0 && ep.wait_next_complete(Duration::from_secs(1)).is_some() {}
+                    while ep.pending() > 0
+                        && ep.wait_next_complete(Duration::from_secs(1)).is_some()
+                    {
+                    }
                     let _ = ep.clear_halt().wait();
                     while ep.pending() < IN_TRANSFERS - 1 {
                         let buf = ep.allocate(len);

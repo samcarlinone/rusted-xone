@@ -37,12 +37,19 @@ enum Event {
 /// What the driver is doing. Exactly one of these at any time.
 enum Phase {
     /// Looking for a dongle, next at `at`. `told`: the user knows that none is plugged in.
-    Searching { at: u64, told: bool },
+    Searching {
+        at: u64,
+        told: bool,
+    },
     Running(Box<Running>),
     /// The dongle failed. Try again at `at`.
-    Retrying { at: u64 },
+    Retrying {
+        at: u64,
+    },
     /// About to sleep. If that has not happened by `until`, go on.
-    Asleep { until: u64 },
+    Asleep {
+        until: u64,
+    },
 }
 
 struct Running {
@@ -72,7 +79,11 @@ impl Recovery {
     }
 
     fn boot(&self) -> Boot {
-        if self.reload || (3..5).contains(&self.step()) { Boot::Reload } else { Boot::Normal }
+        if self.reload || (3..5).contains(&self.step()) {
+            Boot::Reload
+        } else {
+            Boot::Normal
+        }
     }
 
     fn booted(&mut self, how: Boot, result: &Result<()>) {
@@ -134,9 +145,11 @@ impl Supervisor {
             rec.clone(),
         );
         let pads = Pads::new(Box::new(factory), cfg.grace_seconds, rec.clone());
-        let saved_channel = std::fs::read_to_string(&cfg.state_file)
-            .ok()
-            .and_then(|s| s.trim().strip_prefix("channel=").and_then(|c| c.parse().ok()));
+        let saved_channel = std::fs::read_to_string(&cfg.state_file).ok().and_then(|s| {
+            s.trim()
+                .strip_prefix("channel=")
+                .and_then(|c| c.parse().ok())
+        });
         Self {
             cfg,
             rec,
@@ -167,12 +180,17 @@ impl Supervisor {
             signal_hook::consts::SIGTERM,
             signal_hook::consts::SIGHUP,
         ])?;
-        std::thread::Builder::new().name("signals".into()).spawn(move || {
-            for _ in signals.forever() {
-                let _ = tx.send(Event::Stop);
-            }
-        })?;
-        self.log(Level::Info, format!("rusted-xone {} started", env!("CARGO_PKG_VERSION")));
+        std::thread::Builder::new()
+            .name("signals".into())
+            .spawn(move || {
+                for _ in signals.forever() {
+                    let _ = tx.send(Event::Stop);
+                }
+            })?;
+        self.log(
+            Level::Info,
+            format!("rusted-xone {} started", env!("CARGO_PKG_VERSION")),
+        );
         notify("READY=1");
 
         loop {
@@ -182,7 +200,10 @@ impl Supervisor {
                 Phase::Running(r) => r.session.next_wake(&self.pads, now),
                 _ => now + SEC / 4,
             };
-            match self.rx.recv_timeout(Duration::from_micros(wake.saturating_sub(now))) {
+            match self
+                .rx
+                .recv_timeout(Duration::from_micros(wake.saturating_sub(now)))
+            {
                 Ok(Event::Stop) => break,
                 Ok(e) => self.event(e),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -193,7 +214,10 @@ impl Supervisor {
 
         self.log(Level::Info, "stopping");
         self.controllers_off();
-        self.phase = Phase::Searching { at: u64::MAX, told: true };
+        self.phase = Phase::Searching {
+            at: u64::MAX,
+            told: true,
+        };
         self.pads.clear();
         let _ = std::fs::remove_file(crate::config::SOCKET_PATH);
         Ok(())
@@ -250,19 +274,28 @@ impl Supervisor {
 
         let gap = sleep_clock();
         if gap > self.clock_gap + 1 {
-            self.log(Level::Info, format!("machine slept for {} s", gap - self.clock_gap));
+            self.log(
+                Level::Info,
+                format!("machine slept for {} s", gap - self.clock_gap),
+            );
             self.clock_gap = gap;
             // Normally "resume" does this. This covers a missing sleep hook.
             if matches!(self.phase, Phase::Running(_)) {
                 self.log(Level::Info, "restarting after sleep");
                 self.pads.dongle_failed();
             }
-            self.phase = Phase::Searching { at: now, told: false };
+            self.phase = Phase::Searching {
+                at: now,
+                told: false,
+            };
         }
         match self.phase {
             Phase::Asleep { until } if now >= until => {
                 self.log(Level::Warn, "expected to sleep but did not, continuing");
-                self.phase = Phase::Searching { at: now, told: false };
+                self.phase = Phase::Searching {
+                    at: now,
+                    told: false,
+                };
             }
             Phase::Searching { at, told } if now >= at => self.try_start(told),
             Phase::Retrying { at } if now >= at => self.try_start(false),
@@ -300,7 +333,11 @@ impl Supervisor {
         match self.start(&info) {
             Ok(session) => {
                 let (started, generation) = (self.rec.now(), self.generation);
-                self.phase = Phase::Running(Box::new(Running { session, started, generation }));
+                self.phase = Phase::Running(Box::new(Running {
+                    session,
+                    started,
+                    generation,
+                }));
                 self.recovery.reconnects = 0;
                 notify("STATUS=Dongle running");
             }
@@ -312,16 +349,25 @@ impl Supervisor {
         self.generation += 1;
         self.log(
             Level::Info,
-            format!("starting dongle {:04x}:{:04x} at {}", info.vendor_id(), info.product_id(), info.sysfs_path().display()),
+            format!(
+                "starting dongle {:04x}:{:04x} at {}",
+                info.vendor_id(),
+                info.product_id(),
+                info.sysfs_path().display()
+            ),
         );
         let image = self.firmware(info.product_id())?;
         // Another driver, usually mt76x2u, may have loaded firmware of its own.
-        let foreign = std::fs::read_link(info.sysfs_path().join(interface_name(info)).join("driver"))
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .filter(|n| n != "usbfs");
+        let foreign =
+            std::fs::read_link(info.sysfs_path().join(interface_name(info)).join("driver"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .filter(|n| n != "usbfs");
         if let Some(d) = &foreign {
-            self.log(Level::Warn, format!("taking the dongle over from kernel driver {d}"));
+            self.log(
+                Level::Warn,
+                format!("taking the dongle over from kernel driver {d}"),
+            );
         }
         if self.recovery.wants_usb_reset() {
             self.log(Level::Warn, "resetting the dongle's USB connection");
@@ -333,7 +379,11 @@ impl Supervisor {
             return Err(Error::Gone);
         }
         self.tune(info);
-        let how = if foreign.is_some() { Boot::Reload } else { self.recovery.boot() };
+        let how = if foreign.is_some() {
+            Boot::Reload
+        } else {
+            self.recovery.boot()
+        };
         let mut radio = Radio::new(NusbDongle::open(info, self.rec.clone())?, self.rec.clone());
         let booted = radio.boot(&image, how);
         self.recovery.booted(how, &booted);
@@ -354,7 +404,10 @@ impl Supervisor {
 
     fn firmware(&self, product: u16) -> Result<Vec<u8>> {
         let name = format!("xone_dongle_{product:04x}.bin");
-        let candidates: [PathBuf; 2] = [self.cfg.firmware_dir.join(&name), Path::new("/lib/firmware").join(&name)];
+        let candidates: [PathBuf; 2] = [
+            self.cfg.firmware_dir.join(&name),
+            Path::new("/lib/firmware").join(&name),
+        ];
         for path in &candidates {
             match std::fs::read(path) {
                 Ok(image) => match split_firmware(&image) {
@@ -365,7 +418,10 @@ impl Supervisor {
                 Err(e) => self.log(Level::Error, format!("{}: {e}", path.display())),
             }
         }
-        Err(Error::Firmware(format!("{} not found, run the installer again to download it", candidates[0].display())))
+        Err(Error::Firmware(format!(
+            "{} not found, run the installer again to download it",
+            candidates[0].display()
+        )))
     }
 
     /// Best-effort USB settings. The driver works without them.
@@ -394,14 +450,19 @@ impl Supervisor {
     fn session_failed(&mut self, e: Error) {
         let failures_before = self.recovery.failures;
         let delay = self.recovery.failed(&e);
-        self.phase = Phase::Retrying { at: self.rec.now() + delay };
+        self.phase = Phase::Retrying {
+            at: self.rec.now() + delay,
+        };
         self.pads.dongle_failed();
         if self.recovery.failures == failures_before {
             self.log(Level::Info, "dongle left the USB bus, looking for it again");
             return;
         }
         let next = self.recovery.failures + 1;
-        self.log(Level::Error, format!("{e}; attempt {next} in {:.1} s", delay as f64 / SEC as f64));
+        self.log(
+            Level::Error,
+            format!("{e}; attempt {next} in {:.1} s", delay as f64 / SEC as f64),
+        );
         notify(&format!("STATUS=Recovering: {e}"));
     }
 
@@ -422,7 +483,9 @@ impl Supervisor {
                 return;
             }
             let result = match self.rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Event::Usb(g, ep, data)) if g == r.generation => r.session.usb_data(ep, &data, &mut self.pads, now),
+                Ok(Event::Usb(g, ep, data)) if g == r.generation => {
+                    r.session.usb_data(ep, &data, &mut self.pads, now)
+                }
                 Ok(Event::UsbError(g, _)) if g == r.generation => return,
                 Ok(Event::Control(_, reply)) => {
                     let _ = reply.send("busy\n".into());
@@ -431,7 +494,10 @@ impl Supervisor {
                 Err(RecvTimeoutError::Disconnected) => return,
                 _ => Ok(()),
             };
-            if result.and_then(|()| r.session.tick(&mut self.pads, now)).is_err() {
+            if result
+                .and_then(|()| r.session.tick(&mut self.pads, now))
+                .is_err()
+            {
                 return;
             }
         }
@@ -476,7 +542,9 @@ impl Supervisor {
                 {
                     self.log(Level::Warn, format!("wake-up by controller not armed: {e}"));
                 }
-                self.phase = Phase::Asleep { until: self.rec.now() + SUSPEND_LIMIT };
+                self.phase = Phase::Asleep {
+                    until: self.rec.now() + SUSPEND_LIMIT,
+                };
                 self.pads.clear();
                 (ok(), Ok(()))
             }
@@ -485,8 +553,14 @@ impl Supervisor {
                 self.clock_gap = sleep_clock();
                 if !matches!(self.phase, Phase::Running(_)) {
                     // Keep a pending firmware reload: sleeping does not repair anything.
-                    self.recovery = Recovery { reload: self.recovery.reload, ..Recovery::default() };
-                    self.phase = Phase::Searching { at: now, told: false };
+                    self.recovery = Recovery {
+                        reload: self.recovery.reload,
+                        ..Recovery::default()
+                    };
+                    self.phase = Phase::Searching {
+                        at: now,
+                        told: false,
+                    };
                 }
                 (ok(), Ok(()))
             }
@@ -500,7 +574,10 @@ impl Supervisor {
             Phase::Asleep { .. } => s.push_str("dongle: stopped for sleep\n"),
             Phase::Searching { .. } => s.push_str("dongle: not plugged in\n"),
             Phase::Retrying { .. } => {
-                s.push_str(&format!("dongle: not running, {} failed attempts\n", self.recovery.failures));
+                s.push_str(&format!(
+                    "dongle: not running, {} failed attempts\n",
+                    self.recovery.failures
+                ));
             }
         }
         if let Some(e) = &self.recovery.last_error {
@@ -513,7 +590,11 @@ impl Supervisor {
 
 /// sysfs name of the dongle's only interface, such as `1-2:1.0`.
 fn interface_name(info: &DeviceInfo) -> String {
-    let dev = info.sysfs_path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dev = info
+        .sysfs_path()
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     format!("{dev}:1.0")
 }
 
@@ -533,7 +614,10 @@ mod tests {
         r.booted(Boot::Reload, &stuck);
         r.failed(&Error::Timeout("firmware upload"));
         assert_eq!(r.boot(), Boot::Reload);
-        r = Recovery { reload: true, ..Recovery::default() };
+        r = Recovery {
+            reload: true,
+            ..Recovery::default()
+        };
         r.booted(Boot::Reload, &Ok(()));
         assert_eq!(r.boot(), Boot::Normal);
     }
@@ -549,6 +633,9 @@ mod tests {
             seen.push((r.boot() == Boot::Reload, r.wants_usb_reset()));
             assert!(r.failed(&Error::Usb("x".into())) <= 30 * SEC);
         }
-        assert_eq!(seen[2..6], [(false, false), (true, false), (true, false), (false, true)]);
+        assert_eq!(
+            seen[2..6],
+            [(false, false), (true, false), (true, false), (false, true)]
+        );
     }
 }

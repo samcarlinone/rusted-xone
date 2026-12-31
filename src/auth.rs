@@ -158,7 +158,11 @@ impl Auth {
         if error != 0 {
             return Step::Failed(format!("controller reported error {error:#04x}"));
         }
-        let got = if options & 0x01 != 0 { Expect::Acknowledgement } else { Expect::Message(command) };
+        let got = if options & 0x01 != 0 {
+            Expect::Acknowledgement
+        } else {
+            Expect::Message(command)
+        };
         if got != self.expecting {
             return Step::Wait;
         }
@@ -167,7 +171,10 @@ impl Auth {
             return if command == 0x01 {
                 self.acknowledged()
             } else {
-                Step::Failed(format!("controller rejected step {:#04x} ({command:#04x})", self.last_sent))
+                Step::Failed(format!(
+                    "controller rejected step {:#04x} ({command:#04x})",
+                    self.last_sent
+                ))
             };
         }
         let &[inner, _version, _, _, ref body @ ..] = data else {

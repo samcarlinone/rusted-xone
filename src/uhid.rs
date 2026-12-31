@@ -32,7 +32,10 @@ pub struct UhidFactory {
 
 impl UhidFactory {
     pub fn new(on_output: impl Fn(Mac, Output) + Send + Sync + 'static, rec: Recorder) -> Self {
-        Self { on_output: Arc::new(on_output), rec }
+        Self {
+            on_output: Arc::new(on_output),
+            rec,
+        }
     }
 }
 
@@ -77,12 +80,21 @@ impl PadFactory for UhidFactory {
         // "Full" until the controller tells us otherwise, which it does right away.
         let battery = Arc::new(AtomicU8::new(0x83));
         let reader = file.try_clone()?;
-        let (stop, on_output, rec, mac) = (closing.clone(), self.on_output.clone(), self.rec.clone(), *mac);
+        let (stop, on_output, rec, mac) = (
+            closing.clone(),
+            self.on_output.clone(),
+            self.rec.clone(),
+            *mac,
+        );
         let level = battery.clone();
         std::thread::Builder::new()
             .name("uhid".into())
             .spawn(move || read_loop(reader, &stop, &level, &rec, |o| on_output(mac, o)))?;
-        Ok(Box::new(UhidPad { file, closing, battery }))
+        Ok(Box::new(UhidPad {
+            file,
+            closing,
+            battery,
+        }))
     }
 }
 
@@ -105,9 +117,18 @@ impl Drop for UhidPad {
     }
 }
 
-fn read_loop(mut file: File, stop: &AtomicBool, battery: &AtomicU8, rec: &Recorder, on_output: impl Fn(Output)) {
+fn read_loop(
+    mut file: File,
+    stop: &AtomicBool,
+    battery: &AtomicU8,
+    rec: &Recorder,
+    on_output: impl Fn(Output),
+) {
     let mut buf = vec![0; EVENT_SIZE];
-    let timeout = Timespec { tv_sec: 0, tv_nsec: 500_000_000 };
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 500_000_000,
+    };
     while !stop.load(Ordering::Relaxed) {
         let mut fds = [PollFd::new(&file, PollFlags::IN)];
         match poll(&mut fds, Some(&timeout)) {
@@ -123,7 +144,10 @@ fn read_loop(mut file: File, stop: &AtomicBool, battery: &AtomicU8, rec: &Record
                 return;
             }
         };
-        let (reply, report) = handle_event(&buf[..n], pad::battery_report(battery.load(Ordering::Relaxed)));
+        let (reply, report) = handle_event(
+            &buf[..n],
+            pad::battery_report(battery.load(Ordering::Relaxed)),
+        );
         if let Some(r) = reply {
             let _ = file.write_all(&r);
         }
@@ -151,7 +175,10 @@ fn handle_event(e: &[u8], battery: [u8; 3]) -> (Option<Vec<u8>>, Option<&[u8]>) 
         })
     };
     match kind {
-        OUTPUT => (None, u16_at(4 + 4096).and_then(|n| e.get(4..4 + usize::from(n)))),
+        OUTPUT => (
+            None,
+            u16_at(4 + 4096).and_then(|n| e.get(4..4 + usize::from(n))),
+        ),
         // Someone starts reading: tell them the battery level without delay.
         OPEN => (Some(input_event(&battery)), None),
         GET_REPORT => {

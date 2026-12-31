@@ -46,13 +46,18 @@ fn section(out: &mut String, name: &str, body: &str) {
 fn command(cmd: &str, args: &[&str]) -> String {
     match Command::new(cmd).args(args).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        Ok(o) => format!("({cmd} failed: {})\n", String::from_utf8_lossy(&o.stderr).trim()),
+        Ok(o) => format!(
+            "({cmd} failed: {})\n",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
         Err(e) => format!("({cmd} not available: {e})\n"),
     }
 }
 
 fn file(path: impl AsRef<Path>) -> Option<String> {
-    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 fn tail(text: &str, n: usize) -> String {
@@ -62,12 +67,28 @@ fn tail(text: &str, n: usize) -> String {
 
 /// Kernel messages that could matter to us, and nothing else about the machine.
 fn kernel_log() -> String {
-    const WORDS: [&str; 9] = ["usb", "xhci", "mt76", "hid", "xone", "xpad", "PM: suspend", "input: Xbox", "045E"];
-    let mut log = command("journalctl", &["-k", "-b", "--no-pager", "-o", "short-monotonic"]);
+    const WORDS: [&str; 9] = [
+        "usb",
+        "xhci",
+        "mt76",
+        "hid",
+        "xone",
+        "xpad",
+        "PM: suspend",
+        "input: Xbox",
+        "045E",
+    ];
+    let mut log = command(
+        "journalctl",
+        &["-k", "-b", "--no-pager", "-o", "short-monotonic"],
+    );
     if log.starts_with('(') {
         log = command("dmesg", &[]);
     }
-    let lines: Vec<_> = log.lines().filter(|l| l.starts_with('(') || WORDS.iter().any(|w| l.contains(w))).collect();
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|l| l.starts_with('(') || WORDS.iter().any(|w| l.contains(w)))
+        .collect();
     tail(&lines.join("\n"), 400)
 }
 
@@ -85,7 +106,12 @@ fn usb_devices() -> String {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
         let get = |f: &str| file(p.join(f)).unwrap_or_default();
         let ours = v == "045e" && PRODUCTS.iter().any(|x| format!("{x:04x}") == d);
-        let _ = write!(out, "{name:<10} {v}:{d} {:>5} Mbit/s  {}", get("speed"), get("product"));
+        let _ = write!(
+            out,
+            "{name:<10} {v}:{d} {:>5} Mbit/s  {}",
+            get("speed"),
+            get("product")
+        );
         if ours {
             let _ = write!(
                 out,
@@ -96,7 +122,11 @@ fn usb_devices() -> String {
             );
             let driver = std::fs::read_link(p.join(format!("{name}:1.0/driver")));
             if let Ok(d) = driver {
-                let _ = write!(out, ", kernel driver {}", d.file_name().unwrap_or_default().to_string_lossy());
+                let _ = write!(
+                    out,
+                    ", kernel driver {}",
+                    d.file_name().unwrap_or_default().to_string_lossy()
+                );
             }
         }
         out.push('\n');
@@ -107,9 +137,15 @@ fn usb_devices() -> String {
 /// Whether every device between the dongle and the processor may wake the machine.
 fn wakeup_path() -> String {
     let mut out = String::new();
-    for d in std::fs::read_dir("/sys/bus/usb/devices").into_iter().flatten().flatten() {
+    for d in std::fs::read_dir("/sys/bus/usb/devices")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         let ours = file(d.path().join("idVendor")).as_deref() == Some("045e")
-            && PRODUCTS.iter().any(|p| file(d.path().join("idProduct")) == Some(format!("{p:04x}")));
+            && PRODUCTS
+                .iter()
+                .any(|p| file(d.path().join("idProduct")) == Some(format!("{p:04x}")));
         if !ours {
             continue;
         }
@@ -125,7 +161,11 @@ fn wakeup_path() -> String {
     for l in acpi.lines().filter(|l| l.contains("XH")) {
         let _ = writeln!(out, "ACPI {l}");
     }
-    let _ = writeln!(out, "sleep mode: {}", file("/sys/power/mem_sleep").unwrap_or_default());
+    let _ = writeln!(
+        out,
+        "sleep mode: {}",
+        file("/sys/power/mem_sleep").unwrap_or_default()
+    );
     out
 }
 
@@ -148,10 +188,20 @@ fn firmware(cfg: &Config) -> String {
 
 /// Everything that precedes the log in a debug file.
 pub fn header(cfg: &Config) -> String {
-    let mut out = format!("== RUSTED-XONE {} DEBUG FILE ==\n{GUIDE}", env!("CARGO_PKG_VERSION"));
+    let mut out = format!(
+        "== RUSTED-XONE {} DEBUG FILE ==\n{GUIDE}",
+        env!("CARGO_PKG_VERSION")
+    );
 
     let os = file("/etc/os-release").unwrap_or_default();
-    let os: Vec<_> = os.lines().filter(|l| ["PRETTY_NAME", "VERSION_ID", "BUILD_ID"].iter().any(|k| l.starts_with(k))).collect();
+    let os: Vec<_> = os
+        .lines()
+        .filter(|l| {
+            ["PRETTY_NAME", "VERSION_ID", "BUILD_ID"]
+                .iter()
+                .any(|k| l.starts_with(k))
+        })
+        .collect();
     let uptime = file("/proc/uptime").unwrap_or_default();
     section(
         &mut out,
@@ -169,7 +219,11 @@ pub fn header(cfg: &Config) -> String {
     );
 
     let config = file(CONFIG_PATH).unwrap_or_else(|| "(no file, defaults in use)".into());
-    section(&mut out, "SETTINGS", &format!("{config}\n\nin effect: {cfg:?}"));
+    section(
+        &mut out,
+        "SETTINGS",
+        &format!("{config}\n\nin effect: {cfg:?}"),
+    );
     section(&mut out, "FIRMWARE FILES", &firmware(cfg));
     section(&mut out, "USB DEVICES", &usb_devices());
 
@@ -179,13 +233,45 @@ pub fn header(cfg: &Config) -> String {
     let modules: Vec<_> = modules
         .lines()
         .filter_map(|l| l.split(' ').next())
-        .filter(|m| ["xone", "xpad", "xow", "mt76", "uhid", "hid_microsoft", "hid_xpadneo", "hid_steam"].iter().any(|k| m.starts_with(k)))
+        .filter(|m| {
+            [
+                "xone",
+                "xpad",
+                "xow",
+                "mt76",
+                "uhid",
+                "hid_microsoft",
+                "hid_xpadneo",
+                "hid_steam",
+            ]
+            .iter()
+            .any(|k| m.starts_with(k))
+        })
         .collect();
     section(&mut out, "RELATED KERNEL MODULES", &modules.join("\n"));
     let input = file("/proc/bus/input/devices").unwrap_or_default();
-    let input: Vec<_> = input.split("\n\n").filter(|b| b.contains("Vendor=045e")).collect();
+    let input: Vec<_> = input
+        .split("\n\n")
+        .filter(|b| b.contains("Vendor=045e"))
+        .collect();
     section(&mut out, "MICROSOFT INPUT DEVICES", &input.join("\n\n"));
-    section(&mut out, "SERVICE", &command("journalctl", &["-u", "rusted-xone", "-b", "--no-pager", "-n", "150", "-o", "short-monotonic"]));
+    section(
+        &mut out,
+        "SERVICE",
+        &command(
+            "journalctl",
+            &[
+                "-u",
+                "rusted-xone",
+                "-b",
+                "--no-pager",
+                "-n",
+                "150",
+                "-o",
+                "short-monotonic",
+            ],
+        ),
+    );
     section(&mut out, "KERNEL LOG", &kernel_log());
     out
 }
@@ -193,7 +279,15 @@ pub fn header(cfg: &Config) -> String {
 /// What to append once a debug run is over.
 pub fn footer(problems: &[String]) -> String {
     let mut out = String::new();
-    section(&mut out, "WARNINGS AND ERRORS", &if problems.is_empty() { "none".into() } else { problems.join("\n") });
+    section(
+        &mut out,
+        "WARNINGS AND ERRORS",
+        &if problems.is_empty() {
+            "none".into()
+        } else {
+            problems.join("\n")
+        },
+    );
     section(&mut out, "KERNEL LOG AT THE END", &kernel_log());
     out
 }
@@ -204,7 +298,10 @@ pub fn default_path(kind: &str) -> PathBuf {
     let home = owner
         .and_then(|u| {
             let passwd = file("/etc/passwd")?;
-            let line = passwd.lines().find(|l| l.split(':').next() == Some(&u))?.to_string();
+            let line = passwd
+                .lines()
+                .find(|l| l.split(':').next() == Some(&u))?
+                .to_string();
             line.split(':').nth(5).map(PathBuf::from)
         })
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
@@ -216,7 +313,10 @@ pub fn default_path(kind: &str) -> PathBuf {
 
 /// Create a new file that belongs to whoever ran sudo. Never follows or replaces anything.
 pub fn create(path: &Path) -> std::io::Result<std::fs::File> {
-    let f = std::fs::File::options().write(true).create_new(true).open(path)?;
+    let f = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
     let id = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
     if let (Some(uid), Some(gid)) = (id("SUDO_UID"), id("SUDO_GID")) {
         let _ = std::os::unix::fs::fchown(&f, Some(uid), Some(gid));

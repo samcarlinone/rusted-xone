@@ -116,7 +116,14 @@ struct Channel {
 }
 
 const fn ch(number: u8, band: u8, width: u8, group: u8, scan: bool) -> Channel {
-    Channel { number, band, width, group, scan, power: 0 }
+    Channel {
+        number,
+        band,
+        width,
+        group,
+        scan,
+        power: 0,
+    }
 }
 
 const CHANNELS: [Channel; 12] = [
@@ -211,7 +218,13 @@ pub struct Radio<U: Usb> {
 
 impl<U: Usb> Radio<U> {
     pub fn new(usb: U, rec: Recorder) -> Self {
-        Self { usb, mac: [0; 6], channels: CHANNELS, current: 0, rec }
+        Self {
+            usb,
+            mac: [0; 6],
+            channels: CHANNELS,
+            current: 0,
+            rec,
+        }
     }
 
     pub fn channel(&self) -> u8 {
@@ -228,18 +241,38 @@ impl<U: Usb> Radio<U> {
     // ---- registers -------------------------------------------------------------------
 
     fn read(&mut self, reg: u32) -> Result<u32> {
-        let (req, addr) = if reg & CFG != 0 { (REQ_READ_CFG, reg & !CFG) } else { (REQ_READ, reg) };
-        let d = self.usb.control_in(req, (addr >> 16) as u16, addr as u16, 4)?;
-        let v = d.get(..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+        let (req, addr) = if reg & CFG != 0 {
+            (REQ_READ_CFG, reg & !CFG)
+        } else {
+            (REQ_READ, reg)
+        };
+        let d = self
+            .usb
+            .control_in(req, (addr >> 16) as u16, addr as u16, 4)?;
+        let v = d
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes);
         let v = v.ok_or_else(|| Error::Usb("short register read".into()))?;
-        self.rec.trace(&format!("reg {addr:04x}{} -> {v:08x}", if reg & CFG != 0 { "c" } else { "" }));
+        self.rec.trace(&format!(
+            "reg {addr:04x}{} -> {v:08x}",
+            if reg & CFG != 0 { "c" } else { "" }
+        ));
         Ok(v)
     }
 
     fn write(&mut self, reg: u32, v: u32) -> Result<()> {
-        let (req, addr) = if reg & CFG != 0 { (REQ_WRITE_CFG, reg & !CFG) } else { (REQ_WRITE, reg) };
-        self.rec.trace(&format!("reg {addr:04x}{} <- {v:08x}", if reg & CFG != 0 { "c" } else { "" }));
-        self.usb.control_out(req, (addr >> 16) as u16, addr as u16, &v.to_le_bytes())
+        let (req, addr) = if reg & CFG != 0 {
+            (REQ_WRITE_CFG, reg & !CFG)
+        } else {
+            (REQ_WRITE, reg)
+        };
+        self.rec.trace(&format!(
+            "reg {addr:04x}{} <- {v:08x}",
+            if reg & CFG != 0 { "c" } else { "" }
+        ));
+        self.usb
+            .control_out(req, (addr >> 16) as u16, addr as u16, &v.to_le_bytes())
     }
 
     fn dev_mode(&mut self, mode: u16) -> Result<()> {
@@ -263,7 +296,9 @@ impl<U: Usb> Radio<U> {
         ctrl &= !(0x03ff_00c0);
         ctrl |= EFUSE_KICK | u32::from(addr & !0x0f) << 16;
         self.write(EFUSE_CTRL, ctrl)?;
-        self.poll(EFUSE_CTRL, "reading chip calibration", |v| v & EFUSE_KICK == 0)?;
+        self.poll(EFUSE_CTRL, "reading chip calibration", |v| {
+            v & EFUSE_KICK == 0
+        })?;
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
             let off = u32::from(addr & 0x0c) + out.len() as u32;
@@ -323,7 +358,11 @@ impl<U: Usb> Radio<U> {
                     return Ok(());
                 }
                 Err(Error::Gone) => return Err(Error::Gone),
-                Err(e) => self.rec.log(Level::Warn, "radio", format!("firmware restart failed ({e}), uploading again")),
+                Err(e) => self.rec.log(
+                    Level::Warn,
+                    "radio",
+                    format!("firmware restart failed ({e}), uploading again"),
+                ),
             }
         }
         if state != 0 {
@@ -381,10 +420,13 @@ impl<U: Usb> Radio<U> {
             self.write(FW_STATE, base + (i * FW_CHUNK) as u32)?;
             self.write(FW_DMA_LEN, len << 16)?;
             let msg = wlan::frame_message(1 << 30 | 2 << 27, chunk);
-            self.rec.trace(&format!("firmware chunk {i} at {base:06x}, {len} bytes"));
+            self.rec
+                .trace(&format!("firmware chunk {i} at {base:06x}, {len} bytes"));
             self.usb.bulk_out(&msg)?;
             self.usb.flush()?;
-            self.poll(FW_DMA_LEN, "firmware upload", |v| v == 0xc000_0000 | len << 16)?;
+            self.poll(FW_DMA_LEN, "firmware upload", |v| {
+                v == 0xc000_0000 | len << 16
+            })?;
         }
         Ok(())
     }
@@ -467,8 +509,11 @@ impl<U: Usb> Radio<U> {
     }
 
     fn channel_power(&mut self, c: Channel) -> Result<u8> {
-        let (addr, idx) =
-            if c.width == 0 { (0x56, 4) } else { (0x62 + u16::from(c.group) * 5, 5) };
+        let (addr, idx) = if c.width == 0 {
+            (0x56, 4)
+        } else {
+            (0x62 + u16::from(c.group) * 5, 5)
+        };
         let e = self.efuse(addr, 8)?;
         let target = e[idx];
         let delta = e[idx + usize::from(c.band)];
@@ -511,7 +556,12 @@ impl<U: Usb> Radio<U> {
         self.switch_channel(c)?;
 
         let mut words = vec![1, u32::from(c.number), self.channels.len() as u32 - 1];
-        words.extend(self.channels.iter().filter(|o| o.number != c.number).map(|o| u32::from(o.number)));
+        words.extend(
+            self.channels
+                .iter()
+                .filter(|o| o.number != c.number)
+                .map(|o| u32::from(o.number)),
+        );
         let body: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.microsoft(MS_CHANNELS, &body)
     }
@@ -565,8 +615,14 @@ impl<U: Usb> Radio<U> {
         let version = self.read(CHIP_VERSION)?;
         let mac = self.read(MAC_SYS_CTRL)?;
         let beacon = self.read(BEACON_TIME)?;
-        if version == 0 || version == u32::MAX || mac & MAC_RX_TX != MAC_RX_TX || beacon & 0x1f_0000 != 0x1f_0000 {
-            return Err(Error::Unhealthy(format!("version {version:08x}, mac {mac:08x}, beacon {beacon:08x}")));
+        if version == 0
+            || version == u32::MAX
+            || mac & MAC_RX_TX != MAC_RX_TX
+            || beacon & 0x1f_0000 != 0x1f_0000
+        {
+            return Err(Error::Unhealthy(format!(
+                "version {version:08x}, mac {mac:08x}, beacon {beacon:08x}"
+            )));
         }
         Ok(())
     }
@@ -606,7 +662,9 @@ impl<U: Usb> Radio<U> {
 
     pub fn accept_pairing(&mut self, addr: &Mac) -> Result<()> {
         let mut f = wlan::mgmt_header(wlan::SUBTYPE_RESERVED, addr, &self.mac);
-        f.extend([0x70, 0x02, 0x00, 0x45, 0x55, 0x01, 0x0f, 0x8f, 0xff, 0x87, 0x1f]);
+        f.extend([
+            0x70, 0x02, 0x00, 0x45, 0x55, 0x01, 0x0f, 0x8f, 0xff, 0x87, 0x1f,
+        ]);
         self.send_wlan(&f, "pairing accepted")
     }
 
@@ -641,7 +699,9 @@ impl<U: Usb> Radio<U> {
         let mut body = (wcid_key(wcid) + WLAN_MEM).to_le_bytes().to_vec();
         body.extend(key);
         let msg = wlan::frame_message(1 << 30 | 2 << 27 | CMD_BURST_WRITE << 20, &body);
-        self.rec.trace(&format!("session key for slot {wcid} written (value not recorded)"));
+        self.rec.trace(&format!(
+            "session key for slot {wcid} written (value not recorded)"
+        ));
         self.usb.bulk_out(&msg)?;
         self.burst(wcid_iv(wcid), &[1, 0, 0, 0x20, 0, 0, 0, 0])?;
         // AES-CCMP, pairwise.
@@ -658,7 +718,15 @@ impl<U: Usb> Radio<U> {
         self.command_noted(CMD_PACKET, &body, "encryption confirmed", false)
     }
 
-    pub fn send_data(&mut self, wcid: u8, addr: &Mac, encrypted: bool, gip: &[u8], note: &str, noisy: bool) -> Result<()> {
+    pub fn send_data(
+        &mut self,
+        wcid: u8,
+        addr: &Mac,
+        encrypted: bool,
+        gip: &[u8],
+        note: &str,
+        noisy: bool,
+    ) -> Result<()> {
         let mut body = vec![0, 0, 0, wcid - 1, 0, 0, 0, 0];
         let hdr = wlan::qos_header(addr, &self.mac, encrypted);
         body.extend(wlan::txwi(wcid - 1, hdr.len() + gip.len()));
@@ -672,12 +740,23 @@ impl<U: Usb> Radio<U> {
 
 /// Validate a firmware image and split it into its two parts.
 pub fn split_firmware(image: &[u8]) -> Result<(&[u8], &[u8])> {
-    let word = |i: usize| image.get(i..i + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+    let word = |i: usize| {
+        image
+            .get(i..i + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
     let (Some(ilm), Some(dlm)) = (word(0), word(4)) else {
         return Err(Error::Firmware("file too short".into()));
     };
-    if image.len() as u64 != FW_HEADER as u64 + u64::from(ilm) + u64::from(dlm) || ilm == 0 || dlm == 0 {
-        return Err(Error::Firmware(format!("not a dongle firmware file (starts {})", hex(&image[..8]))));
+    if image.len() as u64 != FW_HEADER as u64 + u64::from(ilm) + u64::from(dlm)
+        || ilm == 0
+        || dlm == 0
+    {
+        return Err(Error::Firmware(format!(
+            "not a dongle firmware file (starts {})",
+            hex(&image[..8])
+        )));
     }
     Ok(image[FW_HEADER..].split_at(ilm as usize))
 }

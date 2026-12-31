@@ -28,20 +28,26 @@ const NAMES: [(&str, Request); 7] = [
     ("resume", Request::Resume),
 ];
 
-pub fn listen(handler: impl Fn(Request, Sender<String>) + Send + Sync + Clone + 'static) -> io::Result<()> {
+pub fn listen(
+    handler: impl Fn(Request, Sender<String>) + Send + Sync + Clone + 'static,
+) -> io::Result<()> {
     let _ = std::fs::remove_file(SOCKET_PATH);
     let listener = UnixListener::bind(SOCKET_PATH)?;
     // Any local user may ask for status, pairing or a report.
     std::fs::set_permissions(SOCKET_PATH, std::fs::Permissions::from_mode(0o666))?;
-    std::thread::Builder::new().name("control".into()).spawn(move || {
-        for conn in listener.incoming().flatten() {
-            let handler = handler.clone();
-            // One thread each, so a stuck client cannot block the others.
-            let _ = std::thread::Builder::new().name("control-conn".into()).spawn(move || {
-                let _ = serve(conn, handler);
-            });
-        }
-    })?;
+    std::thread::Builder::new()
+        .name("control".into())
+        .spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let handler = handler.clone();
+                // One thread each, so a stuck client cannot block the others.
+                let _ = std::thread::Builder::new()
+                    .name("control-conn".into())
+                    .spawn(move || {
+                        let _ = serve(conn, handler);
+                    });
+            }
+        })?;
     Ok(())
 }
 
@@ -55,14 +61,19 @@ fn serve(mut conn: UnixStream, handler: impl Fn(Request, Sender<String>)) -> io:
     };
     let (tx, rx) = channel();
     handler(*request, tx);
-    let reply = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| "driver did not answer\n".into());
+    let reply = rx
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| "driver did not answer\n".into());
     conn.write_all(reply.as_bytes())
 }
 
 pub fn ask(request: Request) -> io::Result<String> {
     let mut conn = UnixStream::connect(SOCKET_PATH)?;
     conn.set_read_timeout(Some(Duration::from_secs(60)))?;
-    let name = NAMES.iter().find(|(_, r)| *r == request).map_or("", |(n, _)| n);
+    let name = NAMES
+        .iter()
+        .find(|(_, r)| *r == request)
+        .map_or("", |(n, _)| n);
     conn.write_all(format!("{name}\n").as_bytes())?;
     let mut reply = String::new();
     conn.read_to_string(&mut reply)?;

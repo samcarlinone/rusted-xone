@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 
 const VHCI: &str = "/sys/devices/platform/vhci_hcd.0";
 
-const DEVICE: [u8; 18] = [18, 1, 0, 2, 0xff, 0xff, 0xff, 64, 0x5e, 0x04, 0xfe, 0x02, 0, 1, 0, 0, 0, 1];
+const DEVICE: [u8; 18] = [
+    18, 1, 0, 2, 0xff, 0xff, 0xff, 64, 0x5e, 0x04, 0xfe, 0x02, 0, 1, 0, 0, 0, 1,
+];
 #[rustfmt::skip]
 const CONFIG: [u8; 39] = [
     9, 2, 39, 0, 1, 1, 0, 0x80, 250,
@@ -58,9 +60,16 @@ impl Plug {
     fn new() -> std::io::Result<Self> {
         let (ours, kernels) = UnixStream::pair()?;
         // Port, socket, device id, speed (3 = high).
-        std::fs::write(format!("{VHCI}/attach"), format!("0 {} 65537 3", kernels.as_raw_fd()))?;
+        std::fs::write(
+            format!("{VHCI}/attach"),
+            format!("0 {} 65537 3", kernels.as_raw_fd()),
+        )?;
         ours.set_nonblocking(true)?;
-        Ok(Self { sock: ours, inbox: Vec::new(), waiting: Vec::new() })
+        Ok(Self {
+            sock: ours,
+            inbox: Vec::new(),
+            waiting: Vec::new(),
+        })
     }
 
     fn send(&mut self, mut data: &[u8]) {
@@ -125,7 +134,10 @@ impl Plug {
     fn deliver(&mut self, queue: &mut VecDeque<(u8, Vec<u8>)>) {
         let mut later = VecDeque::new();
         while let Some((ep, data)) = queue.pop_front() {
-            let found = self.waiting.iter().position(|w| w.ep == u32::from(ep & 0x7f) && w.len >= data.len());
+            let found = self
+                .waiting
+                .iter()
+                .position(|w| w.ep == u32::from(ep & 0x7f) && w.len >= data.len());
             match found {
                 Some(i) => {
                     let w = self.waiting.remove(i);
@@ -167,7 +179,14 @@ fn main() {
         return;
     }
     let known = |i, v| Controller::new([0x7e, 0xed, 0x80, 0, 0, i], v, true);
-    let mut d = Dongle::new(vec![known(1, 1), known(2, 2), Controller::new([0x7e, 0xed, 0x80, 0, 0, 3], 2, false)], 7);
+    let mut d = Dongle::new(
+        vec![
+            known(1, 1),
+            known(2, 2),
+            Controller::new([0x7e, 0xed, 0x80, 0, 0, 3], 2, false),
+        ],
+        7,
+    );
     rusted_xone::sim::rsa_key();
     let start = Instant::now();
     let (tx, commands) = channel();
@@ -245,10 +264,17 @@ fn main() {
                 }
                 ["faults", a, b, c, e] => {
                     let p = |s: &str| s.parse().unwrap();
-                    d.faults = Faults { drop: p(a), duplicate: p(b), corrupt: p(c), truncate: p(e) };
+                    d.faults = Faults {
+                        drop: p(a),
+                        duplicate: p(b),
+                        corrupt: p(c),
+                        truncate: p(e),
+                    };
                 }
                 ["sleep", _] => resume_at = Instant::now() + Duration::from_millis(n as u64),
-                ["latency", _, count, path] => latency = Some(Latency::new(n, count.parse().unwrap(), path)),
+                ["latency", _, count, path] => {
+                    latency = Some(Latency::new(n, count.parse().unwrap(), path))
+                }
                 ["quit"] => break,
                 ["state"] => {
                     println!(
@@ -270,7 +296,11 @@ fn main() {
                 _ => println!("sim: unknown command {line}"),
             }
         }
-        std::thread::sleep(Duration::from_micros(if latency.is_some() { 50 } else { 500 }));
+        std::thread::sleep(Duration::from_micros(if latency.is_some() {
+            50
+        } else {
+            500
+        }));
     }
     detach(&mut plug, &mut queue);
 }
@@ -304,7 +334,13 @@ impl Latency {
                 }
             }
         });
-        Self { controller, left: count, seen, sent: None, times: Vec::new() }
+        Self {
+            controller,
+            left: count,
+            seen,
+            sent: None,
+            times: Vec::new(),
+        }
     }
 
     fn step(&mut self, d: &mut Dongle) -> bool {
@@ -322,7 +358,12 @@ impl Latency {
             None if self.left == 0 => {
                 self.times.sort();
                 let at = |p: usize| self.times[(self.times.len() - 1) * p / 100].as_micros();
-                println!("sim: latency us median {} p95 {} max {}", at(50), at(95), at(100));
+                println!(
+                    "sim: latency us median {} p95 {} max {}",
+                    at(50),
+                    at(95),
+                    at(100)
+                );
                 return true;
             }
             None => {

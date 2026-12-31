@@ -75,8 +75,17 @@ impl PadState {
         let mut r = [0u8; 17];
         r[0] = REPORT_INPUT;
         // Signed to unsigned. GIP's Y axis points up, HID's down.
-        let sticks = [word(6) ^ 0x8000, !(word(8) ^ 0x8000), word(10) ^ 0x8000, !(word(12) ^ 0x8000)];
-        for (i, v) in sticks.into_iter().chain([word(2).min(1023), word(4).min(1023)]).enumerate() {
+        let sticks = [
+            word(6) ^ 0x8000,
+            !(word(8) ^ 0x8000),
+            word(10) ^ 0x8000,
+            !(word(12) ^ 0x8000),
+        ];
+        for (i, v) in sticks
+            .into_iter()
+            .chain([word(2).min(1023), word(4).min(1023)])
+            .enumerate()
+        {
             r[1 + 2 * i..3 + 2 * i].copy_from_slice(&v.to_le_bytes());
         }
         let bit = |n: u32| b >> n & 1 != 0;
@@ -93,7 +102,18 @@ impl PadState {
             _ => 0,
         };
         // (GIP button, HID button)
-        let map = [(4, 0), (5, 1), (6, 3), (7, 4), (12, 6), (13, 7), (3, 10), (2, 11), (14, 13), (15, 14)];
+        let map = [
+            (4, 0),
+            (5, 1),
+            (6, 3),
+            (7, 4),
+            (12, 6),
+            (13, 7),
+            (3, 10),
+            (2, 11),
+            (14, 13),
+            (15, 14),
+        ];
         let mut out = u16::from(self.guide) << 12;
         for (from, to) in map {
             out |= u16::from(bit(from)) << to;
@@ -114,14 +134,31 @@ pub fn battery_report(status: u8) -> [u8; 3] {
 /// Something a game or the kernel asked of a virtual gamepad.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
-    Rumble { motors: u8, level: [u8; 4], timing: [u8; 3] },
+    Rumble {
+        motors: u8,
+        level: [u8; 4],
+        timing: [u8; 3],
+    },
 }
 
 pub fn parse_output(r: &[u8]) -> Option<Output> {
     match *r {
-        [REPORT_RUMBLE, motors, a, b, c, d, duration, delay, repeat, ..] => {
-            Some(Output::Rumble { motors, level: [a, b, c, d], timing: [duration, delay, repeat] })
-        }
+        [
+            REPORT_RUMBLE,
+            motors,
+            a,
+            b,
+            c,
+            d,
+            duration,
+            delay,
+            repeat,
+            ..,
+        ] => Some(Output::Rumble {
+            motors,
+            level: [a, b, c, d],
+            timing: [duration, delay, repeat],
+        }),
         _ => None,
     }
 }
@@ -140,7 +177,11 @@ pub struct Rumble {
 
 impl Rumble {
     pub fn request(&mut self, o: &Output, now: u64) {
-        let Output::Rumble { motors, level, timing: [duration, delay, repeat] } = *o;
+        let Output::Rumble {
+            motors,
+            level,
+            timing: [duration, delay, repeat],
+        } = *o;
         // Motors that are not mentioned go on, unless their time is up.
         let mut new = if now < self.end { self.level } else { [0; 4] };
         for (i, bit) in [3, 2, 1, 0].into_iter().enumerate() {
@@ -150,7 +191,13 @@ impl Rumble {
         }
         // Times are in units of 10 ms.
         let (on, off) = (u64::from(duration) * 10_000, u64::from(delay) * 10_000);
-        *self = Self { level: new, start: now, on, off, end: now + (on + off) * (u64::from(repeat) + 1) };
+        *self = Self {
+            level: new,
+            start: now,
+            on,
+            off,
+            end: now + (on + off) * (u64::from(repeat) + 1),
+        };
     }
 
     /// What the motors should do now, and when that changes.
@@ -163,7 +210,11 @@ impl Rumble {
         }
         let cycle = self.on + self.off;
         let position = now.saturating_sub(self.start) % cycle;
-        if position < self.on { (self.level, now + self.on - position) } else { ([0; 4], now + cycle - position) }
+        if position < self.on {
+            (self.level, now + self.on - position)
+        } else {
+            ([0; 4], now + cycle - position)
+        }
     }
 }
 
